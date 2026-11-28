@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -218,6 +218,52 @@ int main() try {
             "Incomplete output never enters cache");
     require((*timeline.render(4, frameAt(4), evaluate, recovery))[0] == 4,
             "First request after failure starts clean");
+
+    // --- v0.5.0 Magpie 0.6.14 parity tests ---
+    {
+        // Midtone strength affects midtone L (~0.55) without affecting deep shadows
+        DetailSettings midLow, midHigh;
+        midLow.midtone = 0.0f;
+        midHigh.midtone = 2.0f;
+        const Rgb midBase{0.45f, 0.45f, 0.45f};
+        const Rgb midNr{0.55f, 0.55f, 0.55f};
+        const Rgb cLow = controlProxy(midBase, midNr, midLow);
+        const Rgb cHigh = controlProxy(midBase, midNr, midHigh);
+        require(cHigh[0] > cLow[0] + 0.02f, "Midtone strength must scale midtone lightness");
+
+        // ChromaProtection = 1.0 suppresses hue/chroma shift while keeping lightness
+        DetailSettings cp;
+        cp.chromaProtection = 1.0f;
+        const Rgb neutralBase{0.5f, 0.5f, 0.5f};
+        const Rgb tintedNr{0.65f, 0.45f, 0.45f};
+        const Rgb cpOut = controlProxy(neutralBase, tintedNr, cp);
+        require(std::abs(cpOut[0] - cpOut[1]) < 2e-3f && std::abs(cpOut[1] - cpOut[2]) < 2e-3f,
+                "ChromaProtection=1.0 must suppress chroma shift on neutral base");
+
+        // All 7 diagnostic views produce finite [0, 1] pixels
+        for (int dv = 1; dv <= 7; ++dv) {
+            DetailSettings ds;
+            ds.diagnosticView = static_cast<DiagnosticView>(dv);
+            ds.hueProtection = 0.3f;
+            ds.darkProtection = 0.2f;
+            ds.compression = 0.4f;
+            std::vector<Rgb> diagOut;
+            controlFrame(base, neural, 7, 5, ds, diagOut);
+            for (const auto& px : diagOut)
+                for (float v : px)
+                    require(std::isfinite(v) && v >= 0.0f && v <= 1.0f,
+                            "Diagnostic view pixel out of [0,1]");
+        }
+
+        // Inference extent clamp & even alignment
+        auto [w100, h100] = computeInferenceExtent(3840, 2160, 100);
+        require(w100 == 3840 && h100 == 2160, "100% scale must keep full extent");
+        auto [w50, h50] = computeInferenceExtent(3840, 2160, 50);
+        require(w50 == 1920 && h50 == 1080, "50% of 4K must be 1920x1080");
+        auto [wMin, hMin] = computeInferenceExtent(320, 180, 25);
+        require(wMin == 256 && hMin == 144, "Minimum inference extent floor must be 256x144");
+    }
+
     std::cout << "Core color/control contracts passed; gray_axis_max_jump=" << maxJump << '\n';
     return 0;
 } catch (const std::exception& e) {

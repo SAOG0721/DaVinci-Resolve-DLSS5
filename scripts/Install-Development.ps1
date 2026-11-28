@@ -12,7 +12,7 @@ if(!$PackageRoot){
     $PackageRoot=if((Test-Path -LiteralPath (Join-Path $PSScriptRoot 'manifest.json')) -or
         (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'ResolveDlss5.ofx.bundle\Contents\package.json'))){
         $PSScriptRoot
-    }else{[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\dist\0.4.1'))}
+    }else{[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\dist\0.5.0'))}
 }
 $PackageRoot=[IO.Path]::GetFullPath($PackageRoot)
 $targetRoot='C:\Program Files\Common Files\OFX\Plugins\ResolveDlss5.ofx.bundle'
@@ -34,7 +34,7 @@ if((Get-FileHash -LiteralPath $sourcePlugin -Algorithm SHA256).Hash -ne $manifes
 if(!(Test-Path -LiteralPath $RuntimeDll -PathType Leaf)){throw 'Runtime DLL file was not found'}
 # Use the selected runtime; its hash checks copying and the restore receipt only.
 $runtimeHash=(Get-FileHash -LiteralPath $RuntimeDll -Algorithm SHA256).Hash
-if($manifest.Version -notin @('0.4.1','0.4.0','0.4.0-dev-s0')){throw 'Unsupported development manifest'}
+if($manifest.Version -notin @('0.5.0','0.4.1','0.4.0','0.4.0-dev-s0')){throw 'Unsupported development manifest'}
 $compactPackage=($manifest.InstallerFormat -eq 1)
 if($compactPackage){
     $summary=$manifest.ValidationSummary
@@ -74,14 +74,17 @@ if($Validation -and !$compactPackage){
         if($evidence.PluginSHA256 -ne $manifest.PluginSHA256 -or
             (Get-FileHash -LiteralPath $reportPath).Hash -ne $evidence.ContractReportSHA256){throw 'Validation evidence mismatch'}
     }else{
-        $reportPath=Join-Path $PSScriptRoot '..\..\tests\results\ctest-release.xml'
-        $testedBinary=Join-Path $PSScriptRoot '..\..\build\Release\ResolveDlss5.ofx'
+        $reportPath=Join-Path $PSScriptRoot '..\tests\results\v0.5.0-fusion\ctest-release.xml'
+        $testedBinary=Join-Path $PSScriptRoot '..\build\vs2022-x64\Release\ResolveDlss5.ofx'
         if((Get-FileHash -LiteralPath $testedBinary).Hash -ne $manifest.PluginSHA256){throw 'Validation candidate differs from tested build'}
     }
     [xml]$report=Get-Content -LiteralPath $reportPath -Raw
     if([int]$report.testsuite.tests -ne [int]$manifest.TestsPassed -or $report.testsuite.failures -ne '0' -or $report.testsuite.skipped -ne '0'){throw 'Validation installation requires all manifest contract tests'}
 }
 if(Get-Process Resolve -ErrorAction SilentlyContinue){throw 'Close Resolve before applying this private OFX bundle update'}
+if(-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){
+    throw 'Administrator privileges are required to write to C:\Program Files\Common Files\OFX\Plugins. Run this script from an elevated PowerShell.'
+}
 # Only this explicitly named bundle is moved. No database/cache/application
 # directories are touched, and there are no recursive deletion operations.
 if([IO.Path]::GetFullPath($targetRoot) -ne 'C:\Program Files\Common Files\OFX\Plugins\ResolveDlss5.ofx.bundle'){throw 'Unexpected install target'}

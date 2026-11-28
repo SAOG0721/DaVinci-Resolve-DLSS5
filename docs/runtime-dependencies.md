@@ -1,20 +1,21 @@
 # Runtime dependencies
 
-The 0.4.0 binary package includes community-modified `nvngx_dlssnr.dll`
-310.8.0.0, the same runtime published in
-[v0.3.1-experimental](https://github.com/SAOG0721/DaVinci-Resolve-DLSS5/releases/tag/v0.3.1-experimental).
+The v0.5.0 binary package includes the community-modified `nvngx_dlssnr.dll`
+`310.9.16.0` runtime (SHA-256 `A8A237A967469C455A84654932B513AB656FBAA1E0C44504B1E1BF0890F902B8`),
+the same community compatibility build shipped with Magpie Experimental 0.6.14.
 
-Provenance: reused from the existing local plugin installation and verified
-against the referenced release on 2026-10-04. The bundled runtime has the same
-file bytes as that release's documented community DLL. Its applicable NVIDIA
-terms and separate community-modified status are recorded in
-[third-party notices](../THIRD_PARTY_NOTICES.md); the binary bundle includes
-NVIDIA-RTX-SDK-LICENSE.txt. The plugin source uses the repository's MIT license.
+Its applicable NVIDIA terms and separate community-modified status are recorded
+in [third-party notices](../THIRD_PARTY_NOTICES.md); the binary bundle includes
+`Contents/licenses/NVIDIA-RTX-SDK.txt` alongside AMD FidelityFX, NVIDIA Optical
+Flow, and OFX Support Library notices. The plugin source is licensed under
+GNU GPL v3 (`GPL-3.0-only`).
 
-Installation uses the bundled runtime by default. `-RuntimeDll <path>` selects
-another compatible, authorized Feature 18 runtime. The selected file's checksum
-is recorded for file-copy and rollback integrity. Real NGX tests use the runtime
-selected for the build and report its identity.
+Installation uses the bundled runtime by default. Dragging another compatible,
+authorized `nvngx_dlssnr.dll` (such as the NVIDIA original RTX 50 `310.9.16.0`
+build) onto `Install.cmd` or passing `-RuntimeDll <path>` selects that file
+after validating PE x64 NGX exports and records its SHA-256 in the restore
+receipt. Real NGX tests use the runtime selected for the build and report its
+PE version in `Runtime Status`.
 
-See [installation](RELEASE_INSTALL.md) and [README](../README.md). NVOF uses the
-installed NVIDIA driver's API from System32.
+See [installation](RELEASE_INSTALL.md) and [README](../README.md). NVIDIA
+Optical Flow loads `nvofapi64.dll` from Windows System32 at runtime.

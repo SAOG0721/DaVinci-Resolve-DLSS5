@@ -1,15 +1,16 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 
 #include "Feature18Runtime.h"
 
-#include <DirectXPackedVector.h>
 #include <Windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <nvsdk_ngx.h>
+#include <winver.h>
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -25,7 +26,9 @@
 #include <vector>
 
 #include "ColorPipeline.h"
+#include "FastHash.h"
 #include "GpuResourcePool.h"
+#include "NeuralGpuPipeline.h"
 #include "ParallelRows.h"
 
 namespace resolve_dlss5 {
@@ -36,7 +39,8 @@ using Microsoft::WRL::ComPtr;
 constexpr NVSDK_NGX_Feature kFeatureDlssNr = static_cast<NVSDK_NGX_Feature>(18);
 constexpr unsigned long long kSignedSnippetApplicationId = 0x0876232Cull;
 constexpr char kProjectId[] = "7c134ab9-9677-4af5-a2b2-bca943350861";
-constexpr char kEngineVersion[] = "Resolve-DLSS5-1";
+constexpr char kEngineVersion[] = "Resolve-DLSS5-0.5";
+constexpr DWORD kFenceTimeoutMs = 10000;
 
 using SnippetInitExtFn = NVSDK_NGX_Result(NVSDK_CONV*)(unsigned long long, const wchar_t*,
                                                        ID3D12Device*, NVSDK_NGX_Version,
@@ -78,6 +82,12 @@ bool ngxSucceeded(NVSDK_NGX_Result result) noexcept { return NVSDK_NGX_SUCCEED(r
 LONG captureNgxException(DWORD code, DWORD* sehCode) noexcept {
     *sehCode = code;
     return EXCEPTION_EXECUTE_HANDLER;
+}
+
+void NVSDK_CONV ngxResourceReleaseCallback(IUnknown* resource) noexcept {
+    if (resource) {
+        resource->Release();
+    }
 }
 
 NVSDK_NGX_Result callCoreInitSafely(const wchar_t* applicationDataPath, ID3D12Device* device,
@@ -183,7 +193,7 @@ NVSDK_NGX_Result NVSDK_CONV setScalingRatioCallback(NVSDK_NGX_Parameter* paramet
 }
 
 bool setCreateParametersSafely(NVSDK_NGX_Parameter* parameters, unsigned int width,
-                               unsigned int height, int preset, DWORD* sehCode) noexcept {
+                               unsigned int height, int modelPreset, DWORD* sehCode) noexcept {
     *sehCode = 0;
     __try {
         parameters->Set(ngx_parameter::Width, width);
@@ -199,13 +209,15 @@ bool setCreateParametersSafely(NVSDK_NGX_Parameter* parameters, unsigned int wid
         parameters->Set(ngx_parameter::ScalingRatio, 1.0F);
         parameters->Set(ngx_parameter::ScalingRatioCallback,
                         functionAddress(&setScalingRatioCallback));
-        parameters->Set(ngx_parameter::Preset, preset);
+        parameters->Set(ngx_parameter::Preset, static_cast<unsigned int>(std::clamp(modelPreset, 0, 2)));
         parameters->Set(NVSDK_NGX_Parameter_Width, width);
         parameters->Set(NVSDK_NGX_Parameter_Height, height);
         parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue,
                         static_cast<int>(NVSDK_NGX_PerfQuality_Value_Balanced));
         parameters->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1U);
         parameters->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1U);
+        parameters->Set(NVSDK_NGX_Parameter_ResourceReleaseCallback,
+                        functionAddress(&ngxResourceReleaseCallback));
         return true;
     } __except (captureNgxException(GetExceptionCode(), sehCode)) {
         return false;
@@ -447,6 +459,20 @@ std::filesystem::path moduleDirectory() {
     return std::filesystem::path(path).parent_path();
 }
 
+std::filesystem::path resolveSnippetDllPath() {
+    std::wstring overridePath(32768, L'\0');
+    const DWORD size = GetEnvironmentVariableW(L"RESOLVE_DLSS5_RUNTIME_DLL", overridePath.data(),
+                                               static_cast<DWORD>(overridePath.size()));
+    if (size > 0 && size < overridePath.size()) {
+        overridePath.resize(size);
+        std::filesystem::path p(overridePath);
+        if (std::filesystem::exists(p)) {
+            return p;
+        }
+    }
+    return moduleDirectory() / L"runtime" / L"nvngx_dlssnr.dll";
+}
+
 std::filesystem::path applicationDataDirectory() {
     std::wstring root(32768, L'\0');
     const DWORD size =
@@ -473,7 +499,7 @@ D3D12_RESOURCE_DESC textureDescription(int width, int height, DXGI_FORMAT format
     return description;
 }
 
-D3D12_RESOURCE_DESC bufferDescription(UINT64 size) noexcept {
+D3D12_RESOURCE_DESC bufferDescription(UINT64 size, bool uav = false) noexcept {
     D3D12_RESOURCE_DESC description{};
     description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     description.Width = size;
@@ -482,15 +508,8 @@ D3D12_RESOURCE_DESC bufferDescription(UINT64 size) noexcept {
     description.MipLevels = 1;
     description.SampleDesc.Count = 1;
     description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    description.Flags = uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
     return description;
-}
-
-D3D12_HEAP_PROPERTIES heapProperties(D3D12_HEAP_TYPE type) noexcept {
-    D3D12_HEAP_PROPERTIES properties{};
-    properties.Type = type;
-    properties.CreationNodeMask = 1;
-    properties.VisibleNodeMask = 1;
-    return properties;
 }
 
 D3D12_RESOURCE_BARRIER transitionBarrier(ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
@@ -504,12 +523,58 @@ D3D12_RESOURCE_BARRIER transitionBarrier(ID3D12Resource* resource, D3D12_RESOURC
     return barrier;
 }
 
+struct PassSignature {
+    int style = 0;
+    float intensity = 1.0f;
+    float localToneStrength = 1.0f;
+    float localStructureStrength = 1.0f;
+    float skinStructureStrength = 0.0f;
+    bool useAutoMask = false;
+    bool uiCorrection = false;
+    bool operator==(const PassSignature&) const = default;
+};
+
+PassSignature extractPassSignature(const Feature18Settings& s, int passIndex) noexcept {
+    if (passIndex == 0) {
+        return {s.style,
+                s.intensity,
+                s.localToneStrength,
+                s.localStructureStrength,
+                s.skinStructureStrength,
+                s.useAutoMask,
+                s.uiCorrection};
+    }
+    const auto& p = s.additionalPasses[static_cast<std::size_t>(passIndex - 1)];
+    return {p.style,
+            p.intensity,
+            p.localToneStrength,
+            p.localStructureStrength,
+            p.skinStructureStrength,
+            p.useAutoMask,
+            p.uiCorrection};
+}
+
+struct EncodingKey {
+    InputEncoding encoding = InputEncoding::Automatic;
+    float paperWhiteScale = 1.0f;
+    float referenceWhiteNits = 203.0f;
+    float peakNits = 1000.0f;
+    bool premultiplied = false;
+    bool operator==(const EncodingKey&) const = default;
+};
+
+EncodingKey extractEncodingKey(const Feature18Settings& s) noexcept {
+    return {s.inputEncoding, s.paperWhiteScale, s.referenceWhiteNits, s.peakNits, s.premultiplied};
+}
+
 struct SharedDeviceSession {
     ComPtr<ID3D12Device> device;
+    LUID adapterLuid{};
     std::shared_ptr<GpuResourcePool> pool;
     bool coreInitialized = false, snippetInitialized = false;
     HMODULE module = nullptr;
     void** hook = nullptr;
+    std::string snippetVersion;
     SnippetInitExtFn init = nullptr;
     CreateFeatureFn create = nullptr;
     EvaluateFeatureFn evaluate = nullptr;
@@ -530,23 +595,48 @@ std::weak_ptr<SharedDeviceSession> g_deviceSession;
 
 }  // namespace
 
+std::string queryFileVersionString(const std::wstring& path) noexcept {
+    try {
+        DWORD handle = 0;
+        const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &handle);
+        if (!size) return "unknown";
+        std::vector<std::byte> data(size);
+        if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data())) return "unknown";
+        VS_FIXEDFILEINFO* info = nullptr;
+        UINT infoLen = 0;
+        if (!VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &infoLen) ||
+            !info || infoLen < sizeof(VS_FIXEDFILEINFO)) {
+            return "unknown";
+        }
+        char buf[64]{};
+        std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u",
+                      static_cast<unsigned>(HIWORD(info->dwFileVersionMS)),
+                      static_cast<unsigned>(LOWORD(info->dwFileVersionMS)),
+                      static_cast<unsigned>(HIWORD(info->dwFileVersionLS)),
+                      static_cast<unsigned>(LOWORD(info->dwFileVersionLS)));
+        return std::string(buf);
+    } catch (...) {
+        return "unknown";
+    }
+}
+
 struct Feature18Runtime::Impl {
     std::mutex mutex;
     std::string lastError;
     int width = 0;
     int height = 0;
-    NrPreset preset = NrPreset::Preset1;
+    int targetWidth = 0;
+    int targetHeight = 0;
+    ModelPreset modelPreset = ModelPreset::Automatic;
     int passCount = 1;
     struct Pass {
         NVSDK_NGX_Parameter* parameters = nullptr;
         NVSDK_NGX_Handle* feature = nullptr;
         ComPtr<ID3D12Resource> output;
-        NrPreset preset = NrPreset::Preset1;
     };
     std::array<Pass, 2> passes;
     bool initialized = false;
     bool failureLatched = false;
-    bool returnNeuralProxy = false;
 
     std::shared_ptr<SharedDeviceSession> session;
     std::vector<GpuResourcePool::Lease> leases;
@@ -554,29 +644,57 @@ struct Feature18Runtime::Impl {
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> commandList;
+    ComPtr<ID3D12CommandAllocator> allocatorPhaseA;
+    ComPtr<ID3D12GraphicsCommandList> commandListPhaseA;
     ComPtr<ID3D12Fence> fence;
     HANDLE fenceEvent = nullptr;
     std::uint64_t fenceValue = 0;
     std::uint64_t evaluateCount = 0;
+    std::unique_ptr<NeuralGpuPipeline> gpuPipeline;
 
-    ComPtr<ID3D12Resource> input;
-    ComPtr<ID3D12Resource> output;
-    ComPtr<ID3D12Resource> motion;
-    ComPtr<ID3D12Resource> depth;
-    ComPtr<ID3D12Resource> inputUpload;
-    ComPtr<ID3D12Resource> motionUpload;
-    ComPtr<ID3D12Resource> outputReadback;
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT inputFootprint{};
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT motionFootprint{};
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT outputFootprint{};
-    std::uint8_t* mappedInput = nullptr;
-    std::uint8_t* mappedMotion = nullptr;
-    std::vector<Rgba8> baseline;
+    // GPU textures & buffers
+    ComPtr<ID3D12Resource> proxyFull;      // SourceExtent R8G8B8A8_UNORM
+    ComPtr<ID3D12Resource> input;          // TargetExtent R8G8B8A8_UNORM (or aliases proxyFull)
+    ComPtr<ID3D12Resource> output;         // TargetExtent R8G8B8A8_UNORM (Pass 1)
+    ComPtr<ID3D12Resource> motion;         // TargetExtent R16G16_FLOAT (UAV)
+    ComPtr<ID3D12Resource> depth;          // TargetExtent R32_FLOAT
+
+    ComPtr<ID3D12Resource> hostInputUpload;    // SourceExtent float4 UPLOAD (CPU path)
+    ComPtr<ID3D12Resource> hostOutputDefault;  // SourceExtent float4 DEFAULT UAV (CPU / temporal scratch)
+    ComPtr<ID3D12Resource> hostOutputReadback; // SourceExtent float4 READBACK (CPU path)
+    ComPtr<ID3D12Resource> motionBufUpload;    // SourceExtent float2 UPLOAD
+    ComPtr<ID3D12Resource> confBufUpload;      // SourceExtent float UPLOAD
+    ComPtr<ID3D12Resource> proxyReadback;      // TargetExtent R8G8B8A8_UNORM READBACK (returnNeuralProxy)
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT proxyReadbackFootprint{};
+
+    // Lazy GPU-native temporal scratch buffers (allocated only when GPU Anti-flicker is active)
+    ComPtr<ID3D12Resource> tempCurrentBuf;     // SourceExtent float4 DEFAULT UAV
+    ComPtr<ID3D12Resource> tempGuideBuf;       // SourceExtent uint DEFAULT UAV
+    ComPtr<ID3D12Resource> tempDeltaOutBuf;    // SourceExtent float4 DEFAULT UAV
+    ComPtr<ID3D12Resource> gpuFullMotionBuf;   // SourceExtent float2 DEFAULT UAV
+
+    float* mappedHostInput = nullptr;
+    float* mappedMotionBuf = nullptr;
+    float* mappedConfBuf = nullptr;
+
+    // Pass-suffix cache metadata (GPU textures remain resident in output & passes[i].output)
+    bool cacheValid = false;
+    std::array<unsigned char, 32> cachedSourceDigest{};
+    std::array<unsigned char, 32> cachedMotionDigest{};
+    bool cachedHasMotion = false;
+    EncodingKey cachedEncoding{};
+    int cachedPassCount = 0;
+    std::array<PassSignature, 3> cachedPasses{};
+
+    // GPU-shared pass-suffix cache metadata (for zero-copy CUDA-D3D12 path)
+    bool gpuCacheValid = false;
+    GpuFrameCacheKey gpuCacheKey{};
+    EncodingKey gpuCachedEncoding{};
+    int gpuCachedPassCount = 0;
+    std::array<PassSignature, 3> gpuCachedPasses{};
 
     NVSDK_NGX_Parameter* parameters = nullptr;
     NVSDK_NGX_Handle* feature = nullptr;
-    bool coreInitialized = false;
-    bool snippetInitialized = false;
     HMODULE snippetModule = nullptr;
     SnippetInitExtFn snippetInit = nullptr;
     CreateFeatureFn snippetCreate = nullptr;
@@ -584,6 +702,38 @@ struct Feature18Runtime::Impl {
     ReleaseFeatureFn snippetRelease = nullptr;
     ShutdownFn snippetShutdown = nullptr;
     void** snippetIatSlot = nullptr;
+
+    void invalidatePassCache() noexcept {
+        cacheValid = false;
+        cachedPassCount = 0;
+        gpuCacheValid = false;
+        gpuCachedPassCount = 0;
+    }
+
+    bool ensureGpuTemporalScratch() {
+        const UINT64 pixels = static_cast<UINT64>(width) * height;
+        if (!tempCurrentBuf &&
+            !createBuffer(pixels * 16ULL, D3D12_HEAP_TYPE_DEFAULT,
+                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, tempCurrentBuf, true)) {
+            return false;
+        }
+        if (!tempGuideBuf &&
+            !createBuffer(pixels * 4ULL, D3D12_HEAP_TYPE_DEFAULT,
+                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, tempGuideBuf, true)) {
+            return false;
+        }
+        if (!tempDeltaOutBuf &&
+            !createBuffer(pixels * 16ULL, D3D12_HEAP_TYPE_DEFAULT,
+                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, tempDeltaOutBuf, true)) {
+            return false;
+        }
+        if (!gpuFullMotionBuf &&
+            !createBuffer(pixels * 8ULL, D3D12_HEAP_TYPE_DEFAULT,
+                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, gpuFullMotionBuf, true)) {
+            return false;
+        }
+        return true;
+    }
 
     bool fail(const std::string& message) {
         lastError = message;
@@ -611,6 +761,7 @@ struct Feature18Runtime::Impl {
     }
 
     bool waitForQueue() {
+        if (!queue || !fence) return true;
         const std::uint64_t value = ++fenceValue;
         HRESULT result = queue->Signal(fence.Get(), value);
         if (FAILED(result)) {
@@ -624,8 +775,18 @@ struct Feature18Runtime::Impl {
         if (FAILED(result)) {
             return failHr("Set D3D12 fence event", result);
         }
-        return WaitForSingleObject(fenceEvent, INFINITE) == WAIT_OBJECT_0 ||
-               fail("Wait for D3D12 fence failed");
+        const DWORD waitResult = WaitForSingleObject(fenceEvent, kFenceTimeoutMs);
+        if (waitResult == WAIT_OBJECT_0) {
+            return true;
+        }
+        const HRESULT removedReason = device ? device->GetDeviceRemovedReason() : S_OK;
+        char msg[256]{};
+        std::snprintf(msg, sizeof(msg),
+                      "Bounded D3D12 fence wait failed (wait=%lu, deviceRemoved=0x%08X)",
+                      static_cast<unsigned long>(waitResult),
+                      static_cast<unsigned int>(removedReason));
+        invalidatePassCache();
+        return fail(msg);
     }
 
     bool executeAndWait() {
@@ -634,7 +795,9 @@ struct Feature18Runtime::Impl {
             return failHr("Close D3D12 command list", result);
         }
         ID3D12CommandList* lists[]{commandList.Get()};
-        for (auto& lease : leases) lease.submitted(fence.Get(), fenceValue + 1);
+        const std::uint64_t targetFence = fenceValue + 1;
+        for (auto& lease : leases) lease.submitted(fence.Get(), targetFence);
+        if (gpuPipeline) gpuPipeline->markSubmitted(fence.Get(), targetFence);
         queue->ExecuteCommandLists(1, lists);
         return waitForQueue();
     }
@@ -663,9 +826,9 @@ struct Feature18Runtime::Impl {
     }
 
     bool createBuffer(UINT64 size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState,
-                      ComPtr<ID3D12Resource>& resource) {
+                      ComPtr<ID3D12Resource>& resource, bool uav = false) {
         try {
-            auto lease = session->pool->acquire(bufferDescription(size), heapType,
+            auto lease = session->pool->acquire(bufferDescription(size, uav), heapType,
                                                 D3D12_HEAP_FLAG_NONE, initialState);
             resource = lease.get();
             leases.push_back(std::move(lease));
@@ -674,6 +837,7 @@ struct Feature18Runtime::Impl {
             return fail(error.what());
         }
     }
+
     void setLeaseState(ID3D12Resource* resource, D3D12_RESOURCE_STATES state) {
         for (auto& lease : leases)
             if (lease.get() == resource) lease.state(state);
@@ -755,7 +919,9 @@ struct Feature18Runtime::Impl {
                                     static_cast<int>(sizeof(adapterName)), nullptr, nullptr);
                 writeDiagnosticLog(std::string("D3D12 adapter selected: ") + adapterName);
                 session->device = device;
-                session->pool = std::make_shared<GpuResourcePool>(device.Get());
+                session->adapterLuid = description.AdapterLuid;
+                session->pool = std::make_shared<GpuResourcePool>(
+                    device.Get(), 2048ULL * 1024ULL * 1024ULL);
                 g_deviceSession = session;
                 return true;
             }
@@ -781,6 +947,19 @@ struct Feature18Runtime::Impl {
                                                IID_PPV_ARGS(commandList.ReleaseAndGetAddressOf()));
         }
         if (SUCCEEDED(result)) {
+            result = device->CreateCommandAllocator(
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                IID_PPV_ARGS(allocatorPhaseA.ReleaseAndGetAddressOf()));
+        }
+        if (SUCCEEDED(result)) {
+            result = device->CreateCommandList(
+                0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocatorPhaseA.Get(), nullptr,
+                IID_PPV_ARGS(commandListPhaseA.ReleaseAndGetAddressOf()));
+            if (SUCCEEDED(result)) {
+                result = commandListPhaseA->Close();
+            }
+        }
+        if (SUCCEEDED(result)) {
             result = device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
                                          IID_PPV_ARGS(fence.ReleaseAndGetAddressOf()));
         }
@@ -788,73 +967,95 @@ struct Feature18Runtime::Impl {
             return failHr("Create D3D12 command objects", result);
         }
         fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        return fenceEvent != nullptr || fail("Create D3D12 fence event failed");
+        if (!fenceEvent) return fail("Create D3D12 fence event failed");
+        try {
+            gpuPipeline = std::make_unique<NeuralGpuPipeline>(device.Get(), session->pool);
+        } catch (const std::exception& e) {
+            return fail(std::string("Create NeuralGpuPipeline failed: ") + e.what());
+        }
+        return true;
     }
 
     bool createFrameResources() {
+        const bool scaled = (targetWidth != width || targetHeight != height);
         if (!createTexture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM,
-                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                           D3D12_RESOURCE_STATE_COPY_DEST, input) ||
-            !createTexture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM,
+                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+                           proxyFull)) {
+            return false;
+        }
+        if (scaled) {
+            if (!createTexture(targetWidth, targetHeight, DXGI_FORMAT_R8G8B8A8_UNORM,
+                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                               D3D12_RESOURCE_STATE_COMMON, input)) {
+                return false;
+            }
+        } else {
+            input = proxyFull;
+        }
+        if (!createTexture(targetWidth, targetHeight, DXGI_FORMAT_R8G8B8A8_UNORM,
                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
                            output) ||
-            !createTexture(width, height, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE,
-                           D3D12_RESOURCE_STATE_COMMON, motion) ||
-            !createTexture(width, height, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE,
-                           D3D12_RESOURCE_STATE_COMMON, depth)) {
+            !createTexture(targetWidth, targetHeight, DXGI_FORMAT_R16G16_FLOAT,
+                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+                           motion) ||
+            !createTexture(targetWidth, targetHeight, DXGI_FORMAT_R32_FLOAT,
+                           D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, depth)) {
             return false;
         }
 
-        const auto inputDescription = input->GetDesc();
-        UINT inputRows = 0;
-        UINT64 inputRowSize = 0;
-        UINT64 inputTotal = 0;
-        device->GetCopyableFootprints(&inputDescription, 0, 1, 0, &inputFootprint, &inputRows,
-                                      &inputRowSize, &inputTotal);
-        if (!createBuffer(inputTotal, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
-                          inputUpload)) {
+        const UINT64 hostBytes = static_cast<UINT64>(width) * height * 16ULL;
+        const UINT64 motionBytes = static_cast<UINT64>(width) * height * 8ULL;
+        const UINT64 confBytes = static_cast<UINT64>(width) * height * 4ULL;
+        if (!createBuffer(hostBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+                          hostInputUpload) ||
+            !createBuffer(hostBytes, D3D12_HEAP_TYPE_DEFAULT,
+                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, hostOutputDefault, true) ||
+            !createBuffer(hostBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+                          hostOutputReadback) ||
+            !createBuffer(motionBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+                          motionBufUpload) ||
+            !createBuffer(confBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+                          confBufUpload)) {
             return false;
         }
+
         const D3D12_RANGE noRead{0, 0};
         void* mapped = nullptr;
-        const HRESULT mapResult = inputUpload->Map(0, &noRead, &mapped);
-        if (FAILED(mapResult) || !mapped) {
-            return failHr("Map input upload", mapResult);
-        }
-        mappedInput = static_cast<std::uint8_t*>(mapped);
+        if (FAILED(hostInputUpload->Map(0, &noRead, &mapped)) || !mapped)
+            return fail("Map hostInputUpload failed");
+        mappedHostInput = static_cast<float*>(mapped);
 
-        const auto motionDescription = motion->GetDesc();
-        UINT64 motionTotal = 0;
-        device->GetCopyableFootprints(&motionDescription, 0, 1, 0, &motionFootprint, nullptr,
-                                      nullptr, &motionTotal);
-        if (!createBuffer(motionTotal, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
-                          motionUpload))
-            return false;
         mapped = nullptr;
-        const auto motionMap = motionUpload->Map(0, &noRead, &mapped);
-        if (FAILED(motionMap) || !mapped) return failHr("Map motion upload", motionMap);
-        mappedMotion = static_cast<std::uint8_t*>(mapped);
+        if (FAILED(motionBufUpload->Map(0, &noRead, &mapped)) || !mapped)
+            return fail("Map motionBufUpload failed");
+        mappedMotionBuf = static_cast<float*>(mapped);
 
-        const auto outputDescription = output->GetDesc();
-        UINT outputRows = 0;
-        UINT64 outputRowSize = 0;
-        UINT64 outputTotal = 0;
-        device->GetCopyableFootprints(&outputDescription, 0, 1, 0, &outputFootprint, &outputRows,
-                                      &outputRowSize, &outputTotal);
-        return createBuffer(outputTotal, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
-                            outputReadback);
+        mapped = nullptr;
+        if (FAILED(confBufUpload->Map(0, &noRead, &mapped)) || !mapped)
+            return fail("Map confBufUpload failed");
+        mappedConfBuf = static_cast<float*>(mapped);
+
+        // Readback buffer for returnNeuralProxy (legacy smoke/contract tests)
+        const auto outDesc = output->GetDesc();
+        UINT64 total = 0;
+        device->GetCopyableFootprints(&outDesc, 0, 1, 0, &proxyReadbackFootprint, nullptr, nullptr,
+                                      &total);
+        return createBuffer(total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+                            proxyReadback);
     }
 
     bool initializeNgx() {
         DWORD sehCode = 0;
         NVSDK_NGX_Result ngxResult = NVSDK_NGX_Result_Success;
         if (!session->snippetInitialized) {
-            const std::filesystem::path runtimeDirectory = moduleDirectory() / L"runtime";
+            const std::filesystem::path dllPath = resolveSnippetDllPath();
+            const std::filesystem::path runtimeDirectory = dllPath.parent_path();
             const std::filesystem::path dataDirectory = applicationDataDirectory();
             std::error_code ignored;
             std::filesystem::create_directories(dataDirectory, ignored);
-            writeDiagnosticLog("NGX paths: runtime=" + runtimeDirectory.string() +
-                               ", data=" + dataDirectory.string());
+            const std::string dllVersion = queryFileVersionString(dllPath.wstring());
+            writeDiagnosticLog("NGX paths: dll=" + dllPath.string() + " (v" + dllVersion +
+                               "), data=" + dataDirectory.string());
 
             const std::wstring featurePath = runtimeDirectory.wstring();
             const wchar_t* paths[]{featurePath.c_str()};
@@ -867,19 +1068,19 @@ struct Feature18Runtime::Impl {
             if (sehCode || !ngxSucceeded(ngxResult)) {
                 return failNgx("NGX Core Init", ngxResult, sehCode);
             }
-            coreInitialized = true;
             session->coreInitialized = true;
             writeDiagnosticLog("NGX Core Init succeeded");
 
-            const std::filesystem::path dllPath = runtimeDirectory / L"nvngx_dlssnr.dll";
             snippetModule =
                 LoadLibraryExW(dllPath.c_str(), nullptr,
                                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
             if (!snippetModule) {
-                return fail("Load private runtime/nvngx_dlssnr.dll failed");
+                return fail("Load private nvngx_dlssnr.dll failed: " + dllPath.string());
             }
             session->module = snippetModule;
-            writeDiagnosticLog("Private DLSSNR runtime loaded: " + dllPath.string());
+            session->snippetVersion = dllVersion;
+            writeDiagnosticLog("Private DLSSNR runtime loaded: " + dllPath.string() + " (v" +
+                               dllVersion + ")");
             snippetInit = getExport<SnippetInitExtFn>(snippetModule, "NVSDK_NGX_D3D12_Init_Ext");
             snippetCreate =
                 getExport<CreateFeatureFn>(snippetModule, "NVSDK_NGX_D3D12_CreateFeature");
@@ -901,15 +1102,13 @@ struct Feature18Runtime::Impl {
             if (sehCode || !ngxSucceeded(ngxResult)) {
                 return failNgx("DLSSNR Init_Ext", ngxResult, sehCode);
             }
-            snippetInitialized = true;
             session->snippetInitialized = true;
             session->init = snippetInit;
             session->create = snippetCreate;
             session->evaluate = snippetEvaluate;
             session->release = snippetRelease;
             session->shutdown = snippetShutdown;
-            writeDiagnosticLog("DLSSNR Init_Ext succeeded");
-
+            writeDiagnosticLog("DLSSNR Init_Ext succeeded (version=" + dllVersion + ")");
         } else {
             snippetModule = session->module;
             snippetInit = session->init;
@@ -918,13 +1117,14 @@ struct Feature18Runtime::Impl {
             snippetRelease = session->release;
             snippetShutdown = session->shutdown;
         }
+
         ngxResult = callAllocateParametersSafely(&parameters, &sehCode);
         if (sehCode || !ngxSucceeded(ngxResult) || !parameters) {
             return failNgx("NGX AllocateParameters", ngxResult, sehCode);
         }
-        if (!setCreateParametersSafely(parameters, static_cast<unsigned int>(width),
-                                       static_cast<unsigned int>(height), static_cast<int>(preset),
-                                       &sehCode)) {
+        if (!setCreateParametersSafely(parameters, static_cast<unsigned int>(targetWidth),
+                                       static_cast<unsigned int>(targetHeight),
+                                       static_cast<int>(modelPreset), &sehCode)) {
             return failNgx("Set Feature 18 creation parameters",
                            NVSDK_NGX_Result_FAIL_PlatformError, sehCode);
         }
@@ -943,8 +1143,7 @@ struct Feature18Runtime::Impl {
         setLeaseState(motion.Get(), D3D12_RESOURCE_STATE_COMMON);
         setLeaseState(depth.Get(), D3D12_RESOURCE_STATE_COMMON);
         if (!executeAndWait()) return false;
-        // Uploads are only needed through this completed initialization fence.
-        // Return their leases before allocating additional pass outputs.
+
         auto* zeroMotionUpload = zeroMotion.Get();
         auto* depthUpload = zeroDepth.Get();
         zeroMotion.Reset();
@@ -952,22 +1151,30 @@ struct Feature18Runtime::Impl {
         std::erase_if(leases, [=](const GpuResourcePool::Lease& lease) {
             return lease.get() == zeroMotionUpload || lease.get() == depthUpload;
         });
-        writeDiagnosticLog("Feature 18 CreateFeature succeeded");
+        writeDiagnosticLog("Feature 18 CreateFeature succeeded (" + std::to_string(targetWidth) +
+                           "x" + std::to_string(targetHeight) +
+                           ", modelPreset=" + std::to_string(static_cast<int>(modelPreset)) + ")");
         return true;
     }
 
     bool initialize(int requestedWidth, int requestedHeight, const Feature18Settings& requested) {
-        const NrPreset value = requested.preset;
-        passCount = requested.passCount;
-        for (int i = 0; i < passCount - 1; ++i)
-            passes[i].preset = requested.additionalPasses[i].preset;
+        const auto [tw, th] =
+            computeInferenceExtent(requestedWidth, requestedHeight, requested.inferenceScalePercent);
         width = requestedWidth;
         height = requestedHeight;
-        preset = value;
+        targetWidth = tw;
+        targetHeight = th;
+        modelPreset = requested.modelPreset;
+        passCount = requested.passCount;
         lastError.clear();
-        writeDiagnosticLog("Initialize requested: " + std::to_string(width) + "x" +
-                           std::to_string(height) +
-                           ", preset=" + std::to_string(static_cast<int>(preset)));
+        invalidatePassCache();
+
+        writeDiagnosticLog("Initialize requested: source=" + std::to_string(width) + "x" +
+                           std::to_string(height) + ", target=" + std::to_string(targetWidth) +
+                           "x" + std::to_string(targetHeight) +
+                           ", modelPreset=" + std::to_string(static_cast<int>(modelPreset)) +
+                           ", passes=" + std::to_string(passCount));
+
         if (!createD3DObjects() || !createFrameResources() || !initializeNgx()) {
             const std::string savedError = lastError;
             shutdown();
@@ -975,21 +1182,22 @@ struct Feature18Runtime::Impl {
             failureLatched = true;
             return false;
         }
+
         if (passCount > 1) {
             if (!resetCommandList()) return false;
             for (int i = 0; i < passCount - 1; ++i) {
-                auto& p = passes[i];
+                auto& p = passes[static_cast<std::size_t>(i)];
                 DWORD seh = 0;
-                if (!createTexture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM,
+                if (!createTexture(targetWidth, targetHeight, DXGI_FORMAT_R8G8B8A8_UNORM,
                                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                                    D3D12_RESOURCE_STATE_COMMON, p.output))
                     return false;
                 auto result = callAllocateParametersSafely(&p.parameters, &seh);
                 if (seh || !ngxSucceeded(result) || !p.parameters)
                     return failNgx("Allocate extra pass parameters", result, seh);
-                if (!setCreateParametersSafely(p.parameters, static_cast<unsigned>(width),
-                                               static_cast<unsigned>(height),
-                                               static_cast<int>(p.preset), &seh))
+                if (!setCreateParametersSafely(p.parameters, static_cast<unsigned>(targetWidth),
+                                               static_cast<unsigned>(targetHeight),
+                                               static_cast<int>(modelPreset), &seh))
                     return failNgx("Configure extra pass", NVSDK_NGX_Result_FAIL_PlatformError,
                                    seh);
                 result = callCreateFeatureSafely(snippetCreate, commandList.Get(), p.parameters,
@@ -1007,6 +1215,7 @@ struct Feature18Runtime::Impl {
     }
 
     void shutdown() noexcept {
+        invalidatePassCache();
         if (queue && fence) {
             waitForQueue();
         }
@@ -1029,25 +1238,42 @@ struct Feature18Runtime::Impl {
             callDestroyParametersSafely(parameters, &sehCode);
             parameters = nullptr;
         }
-        // Session exports, hook and NGX shutdown belong to the final consumer.
         snippetModule = nullptr;
         snippetIatSlot = nullptr;
-        coreInitialized = false;
-        snippetInitialized = false;
-        if (mappedInput && inputUpload) {
+        if (mappedHostInput && hostInputUpload) {
             const D3D12_RANGE noWrite{0, 0};
-            inputUpload->Unmap(0, &noWrite);
+            hostInputUpload->Unmap(0, &noWrite);
         }
-        mappedInput = nullptr;
-        if (mappedMotion && motionUpload) motionUpload->Unmap(0, nullptr);
-        mappedMotion = nullptr;
-        motionUpload.Reset();
-        outputReadback.Reset();
-        inputUpload.Reset();
+        mappedHostInput = nullptr;
+        if (mappedMotionBuf && motionBufUpload) {
+            const D3D12_RANGE noWrite{0, 0};
+            motionBufUpload->Unmap(0, &noWrite);
+        }
+        mappedMotionBuf = nullptr;
+        if (mappedConfBuf && confBufUpload) {
+            const D3D12_RANGE noWrite{0, 0};
+            confBufUpload->Unmap(0, &noWrite);
+        }
+        mappedConfBuf = nullptr;
+
+        gpuPipeline.reset();
+        gpuFullMotionBuf.Reset();
+        tempDeltaOutBuf.Reset();
+        tempGuideBuf.Reset();
+        tempCurrentBuf.Reset();
+        proxyReadback.Reset();
+        confBufUpload.Reset();
+        motionBufUpload.Reset();
+        hostOutputReadback.Reset();
+        hostOutputDefault.Reset();
+        hostInputUpload.Reset();
         depth.Reset();
         motion.Reset();
         output.Reset();
         input.Reset();
+        proxyFull.Reset();
+        commandListPhaseA.Reset();
+        allocatorPhaseA.Reset();
         commandList.Reset();
         allocator.Reset();
         queue.Reset();
@@ -1063,268 +1289,690 @@ struct Feature18Runtime::Impl {
         evaluateCount = 0;
         width = 0;
         height = 0;
+        targetWidth = 0;
+        targetHeight = 0;
     }
 
-    bool uploadSource(const float* source, int sourceRowBytes, const Feature18Settings& settings) {
-        const std::size_t sourceStride =
-            static_cast<std::size_t>(std::abs(static_cast<std::int64_t>(sourceRowBytes)));
-        if (sourceStride < static_cast<std::size_t>(width) * 4U * sizeof(float)) {
-            return fail("Source row stride is smaller than float RGBA width");
-        }
-        // OpenFX addresses rows from the bottom-left, while D3D textures use
-        // the top-left as their screen-space origin. Normalize that boundary
-        // here so NGX receives an upright texture (including its indicator).
-        parallelRows(height, static_cast<size_t>(width) * height, [&](int d3dY) noexcept {
-            const int ofxY = height - 1 - d3dY;
-            const auto* sourceRow =
-                reinterpret_cast<const float*>(reinterpret_cast<const std::byte*>(source) +
-                                               static_cast<std::ptrdiff_t>(ofxY) * sourceRowBytes);
-            auto* destinationRow =
-                mappedInput + static_cast<std::size_t>(d3dY) * inputFootprint.Footprint.RowPitch;
-            for (int x = 0; x < width; ++x) {
-                // Quantization is tracked as the actual neural baseline.
-                Rgb rgb{sourceRow[x * 4], sourceRow[x * 4 + 1], sourceRow[x * 4 + 2]};
-                if (settings.premultiplied) {
-                    const float a = sourceRow[x * 4 + 3];
-                    for (float& v : rgb) v = std::isfinite(a) && a > 1e-6f ? v / a : 0;
-                }
-                const auto pixel = quantizeNeuralProxy(encodeNeuralProxy(rgb, settings));
-                baseline[static_cast<size_t>(ofxY) * width + x] = pixel;
+    // Core GPU command recording used by both CPU-upload path and CUDA-shared-buffer path.
+    bool recordPipeline(ID3D12Resource* hostInputRes, ID3D12Resource* hostOutputRes,
+                        const Feature18Settings& settings, const NeuralPostOptions& postOpts,
+                        bool resetHistory, bool hasMotion, bool hasConfidence,
+                        int startPassIndex, bool returnNeuralProxy,
+                        const GpuSparseNvofInput* sparseNvof = nullptr,
+                        const GpuTemporalInput* gpuTemporal = nullptr,
+                        bool proxyAlreadyPrepared = false) {
+        const bool scaled = (targetWidth != width || targetHeight != height);
+
+        // 1. Encode host float4 -> ProxyFull (only if we need to run >= 1 pass and not prepared in Phase A)
+        if (startPassIndex == 0 && !proxyAlreadyPrepared) {
+            auto proxyToUav = transitionBarrier(proxyFull.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            commandList->ResourceBarrier(1, &proxyToUav);
+            gpuPipeline->recordEncodeHostToProxy(commandList.Get(), hostInputRes, proxyFull.Get(),
+                                                 nullptr, width, height, settings, postOpts);
+            auto proxyToSrv =
+                transitionBarrier(proxyFull.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            commandList->ResourceBarrier(1, &proxyToSrv);
+
+            if (scaled) {
+                auto inToUav = transitionBarrier(input.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                commandList->ResourceBarrier(1, &inToUav);
+                gpuPipeline->recordDownsampleColor(commandList.Get(), proxyFull.Get(), input.Get(),
+                                                   width, height, targetWidth, targetHeight);
+                auto inToSrv =
+                    transitionBarrier(input.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                commandList->ResourceBarrier(1, &inToSrv);
             }
-            // Upload heaps are typically write-combined: stream a whole row
-            // after computing it in cacheable memory instead of tiny stores.
-            std::memcpy(destinationRow, baseline.data() + static_cast<size_t>(ofxY) * width,
-                        static_cast<size_t>(width) * sizeof(Rgba8));
-        });
-        return true;
-    }
+        } else {
+            // Cache hit or Phase A already populated proxyFull & input in COMMON
+            auto proxyToSrv = transitionBarrier(proxyFull.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            commandList->ResourceBarrier(1, &proxyToSrv);
+            if (scaled) {
+                auto inToSrv = transitionBarrier(input.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                commandList->ResourceBarrier(1, &inToSrv);
+            }
+        }
 
-    bool downloadOutput(const float* source, int sourceRowBytes, float* destination,
-                        int destinationRowBytes, const Feature18Settings& settings) {
-        void* mapped = nullptr;
-        // GetCopyableFootprints excludes the final row's unused padding.
-        // A full RowPitch*height range can exceed the allocated resource.
-        const UINT64 readSize =
-            outputFootprint.Offset +
-            static_cast<UINT64>(outputFootprint.Footprint.RowPitch) * (height - 1) +
-            static_cast<UINT64>(width) * 4;
-        if (readSize > outputReadback->GetDesc().Width)
-            return fail("Feature 18 output readback footprint exceeds buffer");
-        const D3D12_RANGE readRange{0, static_cast<SIZE_T>(readSize)};
-        const HRESULT result = outputReadback->Map(0, &readRange, &mapped);
-        if (FAILED(result) || !mapped) {
-            return failHr("Map Feature 18 output readback", result);
+        const bool useGpuTemporal =
+            (!returnNeuralProxy && gpuTemporal && gpuTemporal->enabled && gpuTemporal->recordCallback);
+        const bool useSparseNvof = (sparseNvof != nullptr && sparseNvof->fwdSparse != nullptr);
+        const bool needFullMotionBuf = useGpuTemporal && gpuTemporal->needsMotion && useSparseNvof;
+        if (useGpuTemporal && !ensureGpuTemporalScratch()) {
+            return false;
         }
-        std::vector<Rgba8> neural(static_cast<size_t>(width) * height);
-        for (int y = 0; y < height; ++y) {
-            const auto* row =
-                static_cast<const std::uint8_t*>(mapped) +
-                static_cast<size_t>(height - 1 - y) * outputFootprint.Footprint.RowPitch;
-            for (int x = 0; x < width; ++x)
-                std::memcpy(neural[static_cast<size_t>(y) * width + x].data(), row + x * 4, 4);
+
+        // 2. Run NGX passes [startPassIndex .. passCount - 1]
+        if (startPassIndex < passCount) {
+            auto motionToUav = transitionBarrier(motion.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            commandList->ResourceBarrier(1, &motionToUav);
+            if (useSparseNvof) {
+                gpuPipeline->recordDensifyNvofToMotion(
+                    commandList.Get(), sparseNvof->fwdSparse, sparseNvof->bwdSparse,
+                    sparseNvof->fwdCost, sparseNvof->bwdCost, motion.Get(),
+                    needFullMotionBuf ? gpuFullMotionBuf.Get() : nullptr, width, height,
+                    targetWidth, targetHeight, sparseNvof->grid, sparseNvof->bidirectional,
+                    sparseNvof->costEnabled);
+            } else {
+                gpuPipeline->recordDownsampleGuidance(
+                    commandList.Get(), motionBufUpload.Get(), confBufUpload.Get(), motion.Get(),
+                    width, height, targetWidth, targetHeight, hasMotion, hasConfidence);
+            }
+
+            D3D12_RESOURCE_BARRIER beforeNgx[2]{
+                transitionBarrier(motion.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transitionBarrier(depth.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            };
+            commandList->ResourceBarrier(2, beforeNgx);
+
+            ID3D12Resource* previous =
+                startPassIndex == 0
+                    ? input.Get()
+                    : (startPassIndex == 1 ? output.Get()
+                                           : passes[static_cast<std::size_t>(startPassIndex - 2)]
+                                                 .output.Get());
+            if (startPassIndex > 0) {
+                auto prevToSrv = transitionBarrier(previous, D3D12_RESOURCE_STATE_COMMON,
+                                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                commandList->ResourceBarrier(1, &prevToSrv);
+            }
+
+            for (int index = startPassIndex; index < passCount; ++index) {
+                Feature18Settings passSettings = settings;
+                auto* params = index == 0 ? parameters : passes[static_cast<std::size_t>(index - 1)].parameters;
+                auto* handle = index == 0 ? feature : passes[static_cast<std::size_t>(index - 1)].feature;
+                ID3D12Resource* currentOut =
+                    index == 0 ? output.Get() : passes[static_cast<std::size_t>(index - 1)].output.Get();
+
+                if (index > 0) {
+                    const auto& p = settings.additionalPasses[static_cast<std::size_t>(index - 1)];
+                    passSettings.uiCorrection = p.uiCorrection;
+                    passSettings.style = p.style;
+                    passSettings.intensity = p.intensity;
+                    passSettings.localToneStrength = p.localToneStrength;
+                    passSettings.localStructureStrength = p.localStructureStrength;
+                    passSettings.skinStructureStrength = p.skinStructureStrength;
+                    passSettings.useAutoMask = p.useAutoMask;
+                }
+
+                auto outToUav = transitionBarrier(currentOut, D3D12_RESOURCE_STATE_COMMON,
+                                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                commandList->ResourceBarrier(1, &outToUav);
+
+                DWORD sehCode = 0;
+                if (!setEvaluateParametersSafely(
+                        params, previous, currentOut, motion.Get(), depth.Get(),
+                        static_cast<unsigned>(targetWidth), static_cast<unsigned>(targetHeight),
+                        &passSettings, resetHistory, &sehCode)) {
+                    commandList->Close();
+                    return failNgx("Set NR pass parameters", NVSDK_NGX_Result_FAIL_PlatformError,
+                                   sehCode);
+                }
+                const auto result = callEvaluateFeatureSafely(snippetEvaluate, commandList.Get(),
+                                                              handle, params, &sehCode);
+                if (sehCode || !ngxSucceeded(result)) {
+                    commandList->Close();
+                    return failNgx(("Evaluate NR pass " + std::to_string(index + 1)).c_str(), result,
+                                   sehCode);
+                }
+
+                // Transition currentOut -> SRV for either next pass or PrepareResidual
+                auto outToSrv =
+                    transitionBarrier(currentOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                commandList->ResourceBarrier(1, &outToSrv);
+
+                if (index > startPassIndex) {
+                    // Previous intermediate pass output back to COMMON
+                    auto prevBack =
+                        transitionBarrier(previous, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                          D3D12_RESOURCE_STATE_COMMON);
+                    commandList->ResourceBarrier(1, &prevBack);
+                } else if (startPassIndex > 0) {
+                    auto prevBack =
+                        transitionBarrier(previous, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                          D3D12_RESOURCE_STATE_COMMON);
+                    commandList->ResourceBarrier(1, &prevBack);
+                }
+                previous = currentOut;
+            }
+
+            D3D12_RESOURCE_BARRIER afterNgx[2]{
+                transitionBarrier(motion.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_COMMON),
+                transitionBarrier(depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_COMMON),
+            };
+            commandList->ResourceBarrier(2, afterNgx);
+        } else {
+            // Full pass-suffix cache hit: transition final pass output COMMON -> SRV
+            ID3D12Resource* finalPassOut =
+                passCount == 1 ? output.Get()
+                               : passes[static_cast<std::size_t>(passCount - 2)].output.Get();
+            auto toSrv = transitionBarrier(finalPassOut, D3D12_RESOURCE_STATE_COMMON,
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            commandList->ResourceBarrier(1, &toSrv);
         }
-        const D3D12_RANGE noWrite{0, 0};
-        outputReadback->Unmap(0, &noWrite);
+
+        ID3D12Resource* finalPassOut =
+            passCount == 1 ? output.Get()
+                           : passes[static_cast<std::size_t>(passCount - 2)].output.Get();
+
+        // 3. Either readback raw neural proxy (legacy contract tests) OR run full GPU Detail+Upsample+Composite!
         if (returnNeuralProxy) {
-            parallelRows(height, static_cast<size_t>(width) * height, [&](int y) noexcept {
-                auto* row =
-                    reinterpret_cast<float*>(reinterpret_cast<std::byte*>(destination) +
-                                             static_cast<std::ptrdiff_t>(y) * destinationRowBytes);
-                for (int x = 0; x < width; ++x) {
-                    const Rgb pixel = unpackProxy(neural[static_cast<size_t>(y) * width + x]);
-                    for (int c = 0; c < 3; ++c) row[x * 4 + c] = pixel[c];
-                    row[x * 4 + 3] = 1;
-                }
-            });
-            return true;
-        }
-        std::vector<Rgb> controlled;
-        controlFrame(baseline, neural, width, height, settings.detail, controlled);
-        // Convert the top-left D3D output back to OpenFX's bottom-left row
-        // order. Source and destination remain on the same logical OFX row
-        // for proxy decoding and alpha restoration.
-        for (int ofxY = 0; ofxY < height; ++ofxY) {
-            const auto* sourceRow =
-                reinterpret_cast<const float*>(reinterpret_cast<const std::byte*>(source) +
-                                               static_cast<std::ptrdiff_t>(ofxY) * sourceRowBytes);
-            auto* destinationRow =
-                reinterpret_cast<float*>(reinterpret_cast<std::byte*>(destination) +
-                                         static_cast<std::ptrdiff_t>(ofxY) * destinationRowBytes);
-            for (int x = 0; x < width; ++x) {
-                const size_t i = static_cast<size_t>(ofxY) * width + x;
-                const Rgb delta =
-                    netHostCorrection(unpackProxy(baseline[i]), controlled[i], settings);
-                const float alpha = settings.premultiplied ? (std::isfinite(sourceRow[x * 4 + 3]) &&
-                                                                      sourceRow[x * 4 + 3] > 1e-6f
-                                                                  ? sourceRow[x * 4 + 3]
-                                                                  : 0)
-                                                           : 1;
-                for (int channel = 0; channel < 3; ++channel) {
-                    const float original = sourceRow[x * 4 + channel];
-                    const float correction = delta[channel] * alpha;
-                    destinationRow[x * 4 + channel] =
-                        std::isfinite(original)
-                            ? (correction == 0 ? original : original + correction)
-                            : 0;
-                }
-                destinationRow[x * 4 + 3] = sourceRow[x * 4 + 3];
-            }
+            auto toCopy = transitionBarrier(finalPassOut,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                            D3D12_RESOURCE_STATE_COPY_SOURCE);
+            commandList->ResourceBarrier(1, &toCopy);
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+            dstLoc.pResource = proxyReadback.Get();
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dstLoc.PlacedFootprint = proxyReadbackFootprint;
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+            srcLoc.pResource = finalPassOut;
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            commandList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+            D3D12_RESOURCE_BARRIER restore[3]{
+                transitionBarrier(finalPassOut, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                  D3D12_RESOURCE_STATE_COMMON),
+                transitionBarrier(proxyFull.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_COMMON),
+                transitionBarrier(input.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_COMMON),
+            };
+            commandList->ResourceBarrier(scaled ? 3 : 2, restore);
+        } else if (useGpuTemporal) {
+            NeuralPostOptions rawOpts = postOpts;
+            rawOpts.outputView = 0;
+            rawOpts.outputMix = 1.0f;
+            gpuPipeline->recordDetailAndComposite(
+                commandList.Get(), hostInputRes, proxyFull.Get(), input.Get(), finalPassOut,
+                hostOutputDefault.Get(), width, height, targetWidth, targetHeight, settings,
+                rawOpts);
+
+            auto corrToSrv =
+                transitionBarrier(hostOutputDefault.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            commandList->ResourceBarrier(1, &corrToSrv);
+
+            gpuPipeline->recordPrepareTemporalInput(
+                commandList.Get(), hostInputRes, hostOutputDefault.Get(), tempCurrentBuf.Get(),
+                tempGuideBuf.Get(), width, height, settings, gpuTemporal->isFlowPlus);
+
+            D3D12_RESOURCE_BARRIER tempToSrv[3]{
+                transitionBarrier(tempCurrentBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transitionBarrier(tempGuideBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transitionBarrier(gpuFullMotionBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            };
+            commandList->ResourceBarrier(needFullMotionBuf ? 3 : 2, tempToSrv);
+
+            gpuTemporal->recordCallback(
+                commandList.Get(), tempCurrentBuf.Get(), tempGuideBuf.Get(),
+                needFullMotionBuf ? gpuFullMotionBuf.Get() : nullptr, tempDeltaOutBuf.Get(),
+                fence.Get(), fenceValue + 1);
+
+            auto deltaToSrv =
+                transitionBarrier(tempDeltaOutBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            commandList->ResourceBarrier(1, &deltaToSrv);
+
+            gpuPipeline->recordApplyOutputView(commandList.Get(), hostInputRes,
+                                               tempDeltaOutBuf.Get(), hostOutputRes, width, height,
+                                               postOpts, true);
+
+            D3D12_RESOURCE_BARRIER restoreTemp[5]{
+                transitionBarrier(hostOutputDefault.Get(),
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transitionBarrier(tempCurrentBuf.Get(),
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transitionBarrier(tempGuideBuf.Get(),
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transitionBarrier(tempDeltaOutBuf.Get(),
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transitionBarrier(gpuFullMotionBuf.Get(),
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            };
+            commandList->ResourceBarrier(needFullMotionBuf ? 5 : 4, restoreTemp);
+
+            D3D12_RESOURCE_BARRIER restore[3]{
+                transitionBarrier(finalPassOut, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_COMMON),
+                transitionBarrier(proxyFull.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_COMMON),
+                transitionBarrier(input.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_COMMON),
+            };
+            commandList->ResourceBarrier(scaled ? 3 : 2, restore);
+        } else {
+            gpuPipeline->recordDetailAndComposite(
+                commandList.Get(), hostInputRes, proxyFull.Get(), input.Get(), finalPassOut,
+                hostOutputRes, width, height, targetWidth, targetHeight, settings, postOpts);
+
+            D3D12_RESOURCE_BARRIER restore[3]{
+                transitionBarrier(finalPassOut, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_COMMON),
+                transitionBarrier(proxyFull.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_COMMON),
+                transitionBarrier(input.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_COMMON),
+            };
+            commandList->ResourceBarrier(scaled ? 3 : 2, restore);
         }
         return true;
     }
 
-    bool evaluate(const float* source, int sourceRowBytes, float* destination,
-                  int destinationRowBytes, const Feature18Settings& settings, bool resetHistory,
-                  const float* motionTopLeft, RuntimeTimings* timings) {
+    int computeStartPassIndex(bool resetHistory, bool hasMotion,
+                              const std::array<unsigned char, 32>& srcDigest,
+                              const std::array<unsigned char, 32>& motDigest,
+                              const Feature18Settings& settings) noexcept {
+        if (resetHistory || !cacheValid || cachedHasMotion != hasMotion ||
+            cachedSourceDigest != srcDigest || (hasMotion && cachedMotionDigest != motDigest) ||
+            cachedEncoding != extractEncodingKey(settings)) {
+            return 0;
+        }
+        int matched = 0;
+        const int limit = std::min(passCount, cachedPassCount);
+        for (int i = 0; i < limit; ++i) {
+            if (cachedPasses[static_cast<std::size_t>(i)] == extractPassSignature(settings, i)) {
+                ++matched;
+            } else {
+                break;
+            }
+        }
+        return matched;
+    }
+
+    void commitPassCache(bool hasMotion, const std::array<unsigned char, 32>& srcDigest,
+                         const std::array<unsigned char, 32>& motDigest,
+                         const Feature18Settings& settings) noexcept {
+        cacheValid = true;
+        cachedHasMotion = hasMotion;
+        cachedSourceDigest = srcDigest;
+        cachedMotionDigest = motDigest;
+        cachedEncoding = extractEncodingKey(settings);
+        cachedPassCount = passCount;
+        for (int i = 0; i < passCount; ++i) {
+            cachedPasses[static_cast<std::size_t>(i)] = extractPassSignature(settings, i);
+        }
+    }
+
+    bool evaluateCpu(const float* source, int sourceRowBytes, float* destination,
+                     int destinationRowBytes, const Feature18Settings& settings,
+                     const NeuralPostOptions& postOpts, bool resetHistory, bool returnNeuralProxy,
+                     const float* motionTopLeft, const float* motionConfidenceTopLeft,
+                     RuntimeTimings* timings) {
         using Clock = std::chrono::steady_clock;
         const auto preparationStart = Clock::now();
-        if (!uploadSource(source, sourceRowBytes, settings) || !resetCommandList()) {
+        const std::size_t pixelCount = static_cast<std::size_t>(width) * height;
+        const std::size_t rowFloatCount = static_cast<std::size_t>(width) * 4;
+        const std::size_t rowBytes = rowFloatCount * sizeof(float);
+        const bool hasMotion = (motionTopLeft != nullptr);
+
+        // Fast parallel fingerprint on cacheable CPU source (NEVER read back from write-combined upload heap!)
+        std::array<unsigned char, 32> srcDigest{};
+        if (sourceRowBytes == static_cast<int>(rowBytes)) {
+            srcDigest = fastHashSpan(std::span<const float>(source, pixelCount * 4));
+        } else {
+            // Packed hash when source has non-trivial row stride (negative or padded)
+            std::vector<float> rowHashes(static_cast<std::size_t>(height) * 8);
+            parallelRows(height, pixelCount, [&](int y) noexcept {
+                const auto* srcRow = reinterpret_cast<const float*>(
+                    reinterpret_cast<const std::byte*>(source) +
+                    static_cast<std::ptrdiff_t>(y) * sourceRowBytes);
+                const auto h = fastHashSpan(std::span<const float>(srcRow, rowFloatCount));
+                std::memcpy(rowHashes.data() + static_cast<std::size_t>(y) * 8, h.data(), 32);
+            });
+            srcDigest = fastHashSpan(std::span<const float>(rowHashes));
+        }
+        const std::array<unsigned char, 32> motDigest =
+            hasMotion ? fastHashSpan(std::span<const float>(motionTopLeft, pixelCount * 2))
+                      : std::array<unsigned char, 32>{};
+        const int startPass =
+            computeStartPassIndex(resetHistory, hasMotion, srcDigest, motDigest, settings);
+
+        // Stream host float4 rows into write-combined upload buffer in parallel
+        // (skip upload on full pass-cache hit? No, CompositeToHostVertical reads hostInput!)
+        parallelRows(height, pixelCount, [&](int y) noexcept {
+            const auto* srcRow = reinterpret_cast<const std::byte*>(source) +
+                                 static_cast<std::ptrdiff_t>(y) * sourceRowBytes;
+            std::memcpy(mappedHostInput + static_cast<std::size_t>(y) * rowFloatCount, srcRow,
+                        rowBytes);
+        });
+
+        const bool hasConfidence = (hasMotion && motionConfidenceTopLeft != nullptr);
+        if (hasMotion) {
+            std::memcpy(mappedMotionBuf, motionTopLeft, pixelCount * 2 * sizeof(float));
+            if (hasConfidence) {
+                std::memcpy(mappedConfBuf, motionConfidenceTopLeft, pixelCount * sizeof(float));
+            }
+        }
+
+        if (!resetCommandList()) return false;
+        if (!recordPipeline(hostInputUpload.Get(), hostOutputDefault.Get(), settings, postOpts,
+                            resetHistory, hasMotion, hasConfidence, startPass, returnNeuralProxy)) {
             return false;
         }
 
-        D3D12_TEXTURE_COPY_LOCATION inputDestination{};
-        inputDestination.pResource = input.Get();
-        inputDestination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        D3D12_TEXTURE_COPY_LOCATION inputSource{};
-        inputSource.pResource = inputUpload.Get();
-        inputSource.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        inputSource.PlacedFootprint = inputFootprint;
-        commandList->CopyTextureRegion(&inputDestination, 0, 0, 0, &inputSource, nullptr);
-
-        for (int y = 0; y < height; ++y) {
-            auto* row = reinterpret_cast<uint16_t*>(
-                mappedMotion + static_cast<std::size_t>(y) * motionFootprint.Footprint.RowPitch);
-            if (!motionTopLeft) {
-                // Keep explicit per-frame clearing after external/internal
-                // guidance, but do not convert millions of constant zeros.
-                std::memset(row, 0, static_cast<size_t>(width) * 2 * sizeof(uint16_t));
-                continue;
-            }
-            for (int x = 0; x < width * 2; ++x) {
-                const float value = motionTopLeft[static_cast<std::size_t>(y) * width * 2 + x];
-                if (!std::isfinite(value) || std::abs(value) > 65504) {
-                    commandList->Close();
-                    return fail("Invalid dense motion vector");
-                }
-                row[x] = DirectX::PackedVector::XMConvertFloatToHalf(value);
-            }
-        }
-        auto motionBarrier = transitionBarrier(motion.Get(), D3D12_RESOURCE_STATE_COMMON,
-                                               D3D12_RESOURCE_STATE_COPY_DEST);
-        commandList->ResourceBarrier(1, &motionBarrier);
-        D3D12_TEXTURE_COPY_LOCATION motionDestination{};
-        motionDestination.pResource = motion.Get();
-        motionDestination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        D3D12_TEXTURE_COPY_LOCATION motionSource{};
-        motionSource.pResource = motionUpload.Get();
-        motionSource.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        motionSource.PlacedFootprint = motionFootprint;
-        commandList->CopyTextureRegion(&motionDestination, 0, 0, 0, &motionSource, nullptr);
-
-        D3D12_RESOURCE_BARRIER before[4]{
-            transitionBarrier(input.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            transitionBarrier(output.Get(), D3D12_RESOURCE_STATE_COMMON,
-                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            transitionBarrier(motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            transitionBarrier(depth.Get(), D3D12_RESOURCE_STATE_COMMON,
-                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-        };
-        commandList->ResourceBarrier(ARRAYSIZE(before), before);
-
-        ID3D12Resource* previous = input.Get();
-        ID3D12Resource* last = output.Get();
-        for (int index = 0; index < passCount; ++index) {
-            Feature18Settings passSettings = settings;
-            auto* params = index == 0 ? parameters : passes[index - 1].parameters;
-            auto* handle = index == 0 ? feature : passes[index - 1].feature;
-            last = index == 0 ? output.Get() : passes[index - 1].output.Get();
-            if (index > 0) {
-                const auto& p = settings.additionalPasses[index - 1];
-                passSettings.preset = p.preset;
-                passSettings.uiCorrection = p.uiCorrection;
-                passSettings.style = p.style;
-                passSettings.intensity = p.intensity;
-                passSettings.localToneStrength = p.localToneStrength;
-                passSettings.localStructureStrength = p.localStructureStrength;
-                passSettings.skinStructureStrength = p.skinStructureStrength;
-                passSettings.useAutoMask = p.useAutoMask;
-                D3D12_RESOURCE_BARRIER barriers[]{
-                    transitionBarrier(previous, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    transitionBarrier(last, D3D12_RESOURCE_STATE_COMMON,
-                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
-                commandList->ResourceBarrier(2, barriers);
-            }
-            DWORD sehCode = 0;
-            if (!setEvaluateParametersSafely(
-                    params, previous, last, motion.Get(), depth.Get(), static_cast<unsigned>(width),
-                    static_cast<unsigned>(height), &passSettings, resetHistory, &sehCode)) {
-                commandList->Close();
-                return failNgx("Set NR pass parameters", NVSDK_NGX_Result_FAIL_PlatformError,
-                               sehCode);
-            }
-            const auto result = callEvaluateFeatureSafely(snippetEvaluate, commandList.Get(),
-                                                          handle, params, &sehCode);
-            if (sehCode || !ngxSucceeded(result)) {
-                commandList->Close();
-                return failNgx(("Evaluate NR pass " + std::to_string(index + 1)).c_str(), result,
-                               sehCode);
-            }
-            previous = last;
+        if (!returnNeuralProxy) {
+            auto outToCopy =
+                transitionBarrier(hostOutputDefault.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                  D3D12_RESOURCE_STATE_COPY_SOURCE);
+            commandList->ResourceBarrier(1, &outToCopy);
+            commandList->CopyBufferRegion(hostOutputReadback.Get(), 0, hostOutputDefault.Get(), 0,
+                                          pixelCount * 16ULL);
+            auto outBack =
+                transitionBarrier(hostOutputDefault.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            commandList->ResourceBarrier(1, &outBack);
         }
 
-        const auto outputToCopy = transitionBarrier(last, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                                    D3D12_RESOURCE_STATE_COPY_SOURCE);
-        commandList->ResourceBarrier(1, &outputToCopy);
-        D3D12_TEXTURE_COPY_LOCATION outputDestination{};
-        outputDestination.pResource = outputReadback.Get();
-        outputDestination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        outputDestination.PlacedFootprint = outputFootprint;
-        D3D12_TEXTURE_COPY_LOCATION outputSource{};
-        outputSource.pResource = last;
-        outputSource.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        commandList->CopyTextureRegion(&outputDestination, 0, 0, 0, &outputSource, nullptr);
-
-        D3D12_RESOURCE_BARRIER after[4]{
-            transitionBarrier(input.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                              D3D12_RESOURCE_STATE_COPY_DEST),
-            transitionBarrier(last, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
-            transitionBarrier(motion.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                              D3D12_RESOURCE_STATE_COMMON),
-            transitionBarrier(depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                              D3D12_RESOURCE_STATE_COMMON),
-        };
-        commandList->ResourceBarrier(ARRAYSIZE(after), after);
-        for (int i = 0; i < passCount - 1; ++i) {
-            auto* r = i == 0 ? output.Get() : passes[i - 1].output.Get();
-            const auto barrier = transitionBarrier(
-                r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-            commandList->ResourceBarrier(1, &barrier);
-        }
         const auto submitStart = Clock::now();
-        if (timings)
+        if (timings) {
             timings->prepareMs =
                 std::chrono::duration<double, std::milli>(submitStart - preparationStart).count();
-        if (!executeAndWait()) {
-            return false;
+            timings->passCacheHit = (startPass >= passCount);
+            timings->passesExecuted = std::max(0, passCount - startPass);
         }
+
+        if (!executeAndWait()) return false;
+        commitPassCache(hasMotion, srcDigest, motDigest, settings);
+
         const auto readbackStart = Clock::now();
-        if (timings)
+        if (timings) {
             timings->submitWaitMs =
                 std::chrono::duration<double, std::milli>(readbackStart - submitStart).count();
-        if (!downloadOutput(source, sourceRowBytes, destination, destinationRowBytes, settings)) {
-            return false;
         }
-        if (timings)
+
+        if (returnNeuralProxy) {
+            void* mapped = nullptr;
+            const UINT64 readSize =
+                proxyReadbackFootprint.Offset +
+                static_cast<UINT64>(proxyReadbackFootprint.Footprint.RowPitch) * (targetHeight - 1) +
+                static_cast<UINT64>(targetWidth) * 4;
+            const D3D12_RANGE range{0, static_cast<SIZE_T>(readSize)};
+            if (FAILED(proxyReadback->Map(0, &range, &mapped)) || !mapped) {
+                return fail("Map proxyReadback failed");
+            }
+            const auto* bytes = static_cast<const std::uint8_t*>(mapped);
+            parallelRows(height, pixelCount, [&](int ofxY) noexcept {
+                const int d3dY =
+                    std::clamp((height - 1 - ofxY) * targetHeight / height, 0, targetHeight - 1);
+                const auto* row =
+                    bytes + static_cast<std::size_t>(d3dY) * proxyReadbackFootprint.Footprint.RowPitch;
+                auto* dstRow = reinterpret_cast<float*>(
+                    reinterpret_cast<std::byte*>(destination) +
+                    static_cast<std::ptrdiff_t>(ofxY) * destinationRowBytes);
+                for (int x = 0; x < width; ++x) {
+                    const int sx = std::clamp(x * targetWidth / width, 0, targetWidth - 1);
+                    dstRow[x * 4 + 0] = row[sx * 4 + 0] / 255.0f;
+                    dstRow[x * 4 + 1] = row[sx * 4 + 1] / 255.0f;
+                    dstRow[x * 4 + 2] = row[sx * 4 + 2] / 255.0f;
+                    dstRow[x * 4 + 3] = 1.0f;
+                }
+            });
+            const D3D12_RANGE noWrite{0, 0};
+            proxyReadback->Unmap(0, &noWrite);
+        } else {
+            void* mapped = nullptr;
+            const D3D12_RANGE range{0, static_cast<SIZE_T>(pixelCount * 16ULL)};
+            if (FAILED(hostOutputReadback->Map(0, &range, &mapped)) || !mapped) {
+                return fail("Map hostOutputReadback failed");
+            }
+            const auto* srcFloats = static_cast<const float*>(mapped);
+            parallelRows(height, pixelCount, [&](int y) noexcept {
+                auto* dstRow = reinterpret_cast<std::byte*>(destination) +
+                               static_cast<std::ptrdiff_t>(y) * destinationRowBytes;
+                std::memcpy(dstRow, srcFloats + static_cast<std::size_t>(y) * rowFloatCount,
+                            rowBytes);
+            });
+            const D3D12_RANGE noWrite{0, 0};
+            hostOutputReadback->Unmap(0, &noWrite);
+        }
+
+        if (timings) {
             timings->readbackMs =
                 std::chrono::duration<double, std::milli>(Clock::now() - readbackStart).count();
+        }
         ++evaluateCount;
         if (evaluateCount <= 3 || evaluateCount % 120 == 0) {
-            writeDiagnosticLog(
-                "Feature 18 EvaluateFeature succeeded: frame=" + std::to_string(evaluateCount) +
-                ", reset=" + (resetHistory ? "1" : "0"));
+            writeDiagnosticLog("Feature 18 GPU Evaluate succeeded: frame=" +
+                               std::to_string(evaluateCount) +
+                               ", passesExecuted=" + std::to_string(std::max(0, passCount - startPass)) +
+                               ", scale=" + std::to_string(settings.inferenceScalePercent) + "%");
+        }
+        return true;
+    }
+
+    int computeGpuStartPassIndex(const GpuFrameCacheKey* cacheKey, const Feature18Settings& settings,
+                                 bool resetHistory) const noexcept {
+        if (resetHistory || !gpuCacheValid || !cacheKey || !cacheKey->valid ||
+            gpuCacheKey != *cacheKey || gpuCachedEncoding != extractEncodingKey(settings)) {
+            return 0;
+        }
+        int matched = 0;
+        const int limit = std::min(passCount, gpuCachedPassCount);
+        for (int i = 0; i < limit; ++i) {
+            if (gpuCachedPasses[static_cast<std::size_t>(i)] == extractPassSignature(settings, i)) {
+                ++matched;
+            } else {
+                break;
+            }
+        }
+        return matched;
+    }
+
+    void commitGpuPassCache(const GpuFrameCacheKey* cacheKey,
+                            const Feature18Settings& settings) noexcept {
+        if (!cacheKey || !cacheKey->valid) {
+            gpuCacheValid = false;
+            gpuCachedPassCount = 0;
+            return;
+        }
+        gpuCacheValid = true;
+        gpuCacheKey = *cacheKey;
+        gpuCachedEncoding = extractEncodingKey(settings);
+        gpuCachedPassCount = passCount;
+        for (int i = 0; i < passCount; ++i) {
+            gpuCachedPasses[static_cast<std::size_t>(i)] = extractPassSignature(settings, i);
+        }
+    }
+
+    bool prepareProxyPhaseA(ID3D12Resource* sharedHostInput, ID3D12Resource* sharedRefInput,
+                            ID3D12Resource* outCurrProxyRgba8, ID3D12Resource* outPrevProxyRgba8,
+                            const Feature18Settings& settings, const NeuralPostOptions& postOpts,
+                            ID3D12Fence* externalFence, std::uint64_t waitValue,
+                            std::uint64_t signalValue) {
+        // Wait on previous frame before resetting Phase A allocator
+        if (!waitForQueue()) return false;
+        HRESULT hr = allocatorPhaseA->Reset();
+        if (SUCCEEDED(hr)) {
+            hr = commandListPhaseA->Reset(allocatorPhaseA.Get(), nullptr);
+        }
+        if (FAILED(hr)) return failHr("Reset Phase A command list", hr);
+
+        const bool scaled = (targetWidth != width || targetHeight != height);
+        auto encodeAndPack = [&](ID3D12Resource* hostBuf, ID3D12Resource* outRgba8) {
+            auto proxyToUav = transitionBarrier(proxyFull.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            commandListPhaseA->ResourceBarrier(1, &proxyToUav);
+            gpuPipeline->recordEncodeHostToProxy(commandListPhaseA.Get(), hostBuf, proxyFull.Get(),
+                                                 nullptr, width, height, settings, postOpts);
+            auto proxyToSrv =
+                transitionBarrier(proxyFull.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            commandListPhaseA->ResourceBarrier(1, &proxyToSrv);
+
+            if (scaled) {
+                auto inToUav = transitionBarrier(input.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                commandListPhaseA->ResourceBarrier(1, &inToUav);
+                gpuPipeline->recordDownsampleColor(commandListPhaseA.Get(), proxyFull.Get(),
+                                                   input.Get(), width, height, targetWidth,
+                                                   targetHeight);
+                auto inToSrv =
+                    transitionBarrier(input.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                commandListPhaseA->ResourceBarrier(1, &inToSrv);
+            }
+
+            gpuPipeline->recordPackProxyToLinearRgba8(commandListPhaseA.Get(),
+                                                      scaled ? input.Get() : proxyFull.Get(),
+                                                      outRgba8, targetWidth, targetHeight);
+
+            D3D12_RESOURCE_BARRIER restore[2]{
+                transitionBarrier(proxyFull.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_COMMON),
+                transitionBarrier(input.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_COMMON),
+            };
+            commandListPhaseA->ResourceBarrier(scaled ? 2 : 1, restore);
+        };
+
+        if (sharedRefInput && outPrevProxyRgba8) {
+            encodeAndPack(sharedRefInput, outPrevProxyRgba8);
+        }
+        encodeAndPack(sharedHostInput, outCurrProxyRgba8);
+
+        hr = commandListPhaseA->Close();
+        if (FAILED(hr)) return failHr("Close Phase A command list", hr);
+
+        if (externalFence && waitValue > 0) {
+            const HRESULT waitHr = queue->Wait(externalFence, waitValue);
+            if (FAILED(waitHr)) return failHr("Phase A queue wait on CUDA fence", waitHr);
+        }
+        ID3D12CommandList* lists[]{commandListPhaseA.Get()};
+        const std::uint64_t internalFenceVal = fenceValue + 1;
+        for (auto& lease : leases) lease.submitted(fence.Get(), internalFenceVal);
+        if (gpuPipeline) gpuPipeline->markSubmitted(fence.Get(), internalFenceVal);
+        queue->ExecuteCommandLists(1, lists);
+        if (externalFence && signalValue > 0) {
+            const HRESULT sigHr = queue->Signal(externalFence, signalValue);
+            if (FAILED(sigHr)) return failHr("Phase A queue signal on CUDA fence", sigHr);
+        }
+        return true;
+    }
+
+    bool evaluateGpuShared(ID3D12Resource* sharedHostInput, ID3D12Resource* sharedHostOutput,
+                           const Feature18Settings& settings, const NeuralPostOptions& postOpts,
+                           bool resetHistory, ID3D12Fence* externalFence, std::uint64_t waitValue,
+                           std::uint64_t signalValue, bool syncCpu, const float* motionTopLeft,
+                           const float* motionConfidenceTopLeft, RuntimeTimings* timings,
+                           const GpuSparseNvofInput* sparseNvof,
+                           const GpuTemporalInput* gpuTemporal, const GpuFrameCacheKey* cacheKey,
+                           bool proxyAlreadyPrepared) {
+        using Clock = std::chrono::steady_clock;
+        const auto prepStart = Clock::now();
+        const std::size_t pixelCount = static_cast<std::size_t>(width) * height;
+        const bool hasMotion = (motionTopLeft != nullptr);
+        const bool hasConfidence = (hasMotion && motionConfidenceTopLeft != nullptr);
+        if (hasMotion && !(sparseNvof && sparseNvof->fwdSparse)) {
+            std::memcpy(mappedMotionBuf, motionTopLeft, pixelCount * 2 * sizeof(float));
+            if (hasConfidence) {
+                std::memcpy(mappedConfBuf, motionConfidenceTopLeft, pixelCount * sizeof(float));
+            }
+        }
+
+        // Wait on previous frame's command allocator before resetting (Phase A already waited if run)
+        if (!proxyAlreadyPrepared) {
+            if (!waitForQueue()) return false;
+        }
+        if (!resetCommandList()) return false;
+
+        // CPU pass cache is invalidated; compute GPU pass-suffix cache start pass
+        cacheValid = false;
+        cachedPassCount = 0;
+        const int startPass = computeGpuStartPassIndex(cacheKey, settings, resetHistory);
+
+        if (!recordPipeline(sharedHostInput, sharedHostOutput, settings, postOpts, resetHistory,
+                            hasMotion, hasConfidence, startPass, false, sparseNvof, gpuTemporal,
+                            proxyAlreadyPrepared)) {
+            return false;
+        }
+
+        const HRESULT closeHr = commandList->Close();
+        if (FAILED(closeHr)) return failHr("Close GPU shared command list", closeHr);
+
+        const auto submitStart = Clock::now();
+        if (timings) {
+            timings->prepareMs =
+                std::chrono::duration<double, std::milli>(submitStart - prepStart).count();
+            timings->passCacheHit = (startPass >= passCount);
+            timings->passesExecuted = std::max(0, passCount - startPass);
+        }
+
+        if (externalFence && waitValue > 0) {
+            const HRESULT waitHr = queue->Wait(externalFence, waitValue);
+            if (FAILED(waitHr)) return failHr("Queue wait on CUDA shared fence", waitHr);
+        }
+
+        ID3D12CommandList* lists[]{commandList.Get()};
+        const std::uint64_t internalFenceVal = fenceValue + 1;
+        for (auto& lease : leases) lease.submitted(fence.Get(), internalFenceVal);
+        if (gpuPipeline) gpuPipeline->markSubmitted(fence.Get(), internalFenceVal);
+        queue->ExecuteCommandLists(1, lists);
+
+        if (externalFence && signalValue > 0) {
+            const HRESULT sigHr = queue->Signal(externalFence, signalValue);
+            if (FAILED(sigHr)) return failHr("Queue signal on CUDA shared fence", sigHr);
+        }
+
+        if (syncCpu) {
+            if (!waitForQueue()) return false;
+        } else {
+            ++fenceValue;
+            const HRESULT sigHr = queue->Signal(fence.Get(), fenceValue);
+            if (FAILED(sigHr)) return failHr("Signal internal D3D12 fence", sigHr);
+        }
+
+        commitGpuPassCache(cacheKey, settings);
+
+        if (timings) {
+            timings->submitWaitMs =
+                std::chrono::duration<double, std::milli>(Clock::now() - submitStart).count();
+        }
+        ++evaluateCount;
+        return true;
+    }
+
+    bool ensureSession(int reqWidth, int reqHeight, const Feature18Settings& settings,
+                       bool resetHistory, bool& configurationChanged) {
+        const auto [reqTW, reqTH] =
+            computeInferenceExtent(reqWidth, reqHeight, settings.inferenceScalePercent);
+        configurationChanged = width != reqWidth || height != reqHeight || targetWidth != reqTW ||
+                               targetHeight != reqTH || modelPreset != settings.modelPreset ||
+                               passCount != settings.passCount;
+        if (configurationChanged && initialized) {
+            shutdown();
+        }
+        if (resetHistory && failureLatched) {
+            shutdown();
+            failureLatched = false;
+        }
+        if (failureLatched) {
+            return false;
+        }
+        if (!initialized && !initialize(reqWidth, reqHeight, settings)) {
+            const std::string error = lastError;
+            shutdown();
+            lastError = error;
+            failureLatched = true;
+            return false;
         }
         return true;
     }
@@ -1373,7 +2021,8 @@ bool Feature18Runtime::process(const float* source, int sourceRowBytes, float* d
                                int destinationRowBytes, int width, int height,
                                const Feature18Settings& settings, bool resetHistory,
                                bool returnNeuralProxy, const float* motionTopLeft,
-                               RuntimeTimings* timings) {
+                               RuntimeTimings* timings, const NeuralPostOptions* postOptions,
+                               const float* motionConfidenceTopLeft) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     if (timings) *timings = {};
@@ -1392,35 +2041,111 @@ bool Feature18Runtime::process(const float* source, int sourceRowBytes, float* d
             "Invalid frame/stride, pass count or color settings. HDR peak must be 100-10000 nits "
             "and at least reference white.");
     }
-    impl_->returnNeuralProxy = returnNeuralProxy;
-    impl_->baseline.resize(static_cast<size_t>(width) * height);
-    bool configurationChanged = impl_->width != width || impl_->height != height ||
-                                impl_->preset != settings.preset ||
-                                impl_->passCount != settings.passCount;
-    for (int i = 0; i < settings.passCount - 1; ++i)
-        configurationChanged |= impl_->passes[i].preset != settings.additionalPasses[i].preset;
-    if (configurationChanged && impl_->initialized) {
-        impl_->shutdown();
-    }
-    if (resetHistory && impl_->failureLatched) {
-        impl_->shutdown();
-        impl_->failureLatched = false;
-    }
-    if (impl_->failureLatched) {
-        return false;
-    }
-    if (!impl_->initialized && !impl_->initialize(width, height, settings)) {
-        const std::string error = impl_->lastError;
-        impl_->shutdown();
-        impl_->lastError = error;
-        impl_->failureLatched = true;
+
+    bool configurationChanged = false;
+    if (!impl_->ensureSession(width, height, settings, resetHistory, configurationChanged)) {
         return false;
     }
     if (timings)
         timings->initializeMs =
             std::chrono::duration<double, std::milli>(Clock::now() - locked).count();
-    if (!impl_->evaluate(source, sourceRowBytes, destination, destinationRowBytes, settings,
-                         resetHistory || configurationChanged, motionTopLeft, timings)) {
+
+    const NeuralPostOptions opts = postOptions ? *postOptions : NeuralPostOptions{};
+    if (!impl_->evaluateCpu(source, sourceRowBytes, destination, destinationRowBytes, settings, opts,
+                            resetHistory || configurationChanged, returnNeuralProxy, motionTopLeft,
+                            motionConfidenceTopLeft, timings)) {
+        impl_->failureLatched = true;
+        return false;
+    }
+    impl_->lastError.clear();
+    if (timings)
+        timings->totalMs = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    return true;
+}
+
+bool Feature18Runtime::canHitGpuPassCache(const GpuFrameCacheKey& key,
+                                          const Feature18Settings& settings,
+                                          bool resetHistory) const noexcept {
+    if (!key.valid || resetHistory || !impl_ || !impl_->initialized) return false;
+    std::scoped_lock lock(impl_->mutex);
+    const auto [reqTW, reqTH] =
+        computeInferenceExtent(key.width, key.height, settings.inferenceScalePercent);
+    if (impl_->width != key.width || impl_->height != key.height || impl_->targetWidth != reqTW ||
+        impl_->targetHeight != reqTH || impl_->modelPreset != settings.modelPreset ||
+        impl_->passCount != settings.passCount) {
+        return false;
+    }
+    return impl_->computeGpuStartPassIndex(&key, settings, resetHistory) >= impl_->passCount;
+}
+
+bool Feature18Runtime::prepareGpuProxyPhaseA(ID3D12Resource* sharedHostInput,
+                                             ID3D12Resource* sharedRefInput,
+                                             ID3D12Resource* outCurrProxyRgba8,
+                                             ID3D12Resource* outPrevProxyRgba8, int width,
+                                             int height, const Feature18Settings& settings,
+                                             const NeuralPostOptions& postOptions,
+                                             ID3D12Fence* externalFence, std::uint64_t waitValue,
+                                             std::uint64_t signalValue) {
+    std::scoped_lock executionLock(g_runtimeExecutionMutex);
+    std::scoped_lock lock(impl_->mutex);
+    if (!sharedHostInput || !outCurrProxyRgba8 || width <= 0 || height <= 0 || width > 16384 ||
+        height > 16384 || !validColorSettings(settings) || settings.passCount < 1 ||
+        settings.passCount > 3) {
+        return impl_->fail("Invalid Phase A GPU proxy arguments");
+    }
+    bool configurationChanged = false;
+    if (!impl_->ensureSession(width, height, settings, false, configurationChanged)) {
+        return false;
+    }
+    if (!impl_->prepareProxyPhaseA(sharedHostInput, sharedRefInput, outCurrProxyRgba8,
+                                   outPrevProxyRgba8, settings, postOptions, externalFence,
+                                   waitValue, signalValue)) {
+        impl_->failureLatched = true;
+        return false;
+    }
+    return true;
+}
+
+bool Feature18Runtime::processGpuBuffers(ID3D12Resource* sharedHostInput,
+                                         ID3D12Resource* sharedHostOutput, int width, int height,
+                                         const Feature18Settings& settings, bool resetHistory,
+                                         const NeuralPostOptions& postOptions,
+                                         ID3D12Fence* externalFence, std::uint64_t waitValue,
+                                         std::uint64_t signalValue, bool syncCpu,
+                                         const float* motionTopLeft,
+                                         const float* motionConfidenceTopLeft,
+                                         RuntimeTimings* timings,
+                                         const GpuSparseNvofInput* sparseNvof,
+                                         const GpuTemporalInput* gpuTemporal,
+                                         const GpuFrameCacheKey* cacheKey,
+                                         bool proxyAlreadyPrepared) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    if (timings) *timings = {};
+    std::scoped_lock executionLock(g_runtimeExecutionMutex);
+    std::scoped_lock lock(impl_->mutex);
+    const auto locked = Clock::now();
+    if (timings)
+        timings->lockMs = std::chrono::duration<double, std::milli>(locked - start).count();
+    if (!sharedHostInput || !sharedHostOutput || width <= 0 || height <= 0 || width > 16384 ||
+        height > 16384 || !validColorSettings(settings) || settings.passCount < 1 ||
+        settings.passCount > 3) {
+        return impl_->fail("Invalid shared GPU buffers or settings");
+    }
+
+    bool configurationChanged = false;
+    if (!impl_->ensureSession(width, height, settings, resetHistory, configurationChanged)) {
+        return false;
+    }
+    if (timings)
+        timings->initializeMs =
+            std::chrono::duration<double, std::milli>(Clock::now() - locked).count();
+
+    if (!impl_->evaluateGpuShared(sharedHostInput, sharedHostOutput, settings, postOptions,
+                                  resetHistory || configurationChanged, externalFence, waitValue,
+                                  signalValue, syncCpu, motionTopLeft, motionConfidenceTopLeft,
+                                  timings, sparseNvof, gpuTemporal, cacheKey,
+                                  proxyAlreadyPrepared)) {
         impl_->failureLatched = true;
         return false;
     }
@@ -1431,7 +2156,42 @@ bool Feature18Runtime::process(const float* source, int sourceRowBytes, float* d
 }
 
 const std::string& Feature18Runtime::lastError() const noexcept { return impl_->lastError; }
-ID3D12Device* Feature18Runtime::deviceForPostprocessing() const noexcept { return impl_->device.Get(); }
+bool Feature18Runtime::ensureDevice() {
+    std::scoped_lock executionLock(g_runtimeExecutionMutex);
+    std::scoped_lock lock(impl_->mutex);
+    if (impl_->device) return true;
+    return impl_->chooseDevice();
+}
+ID3D12Device* Feature18Runtime::deviceForPostprocessing() const noexcept {
+    return impl_->device.Get();
+}
+ID3D12CommandQueue* Feature18Runtime::commandQueue() const noexcept { return impl_->queue.Get(); }
+LUID Feature18Runtime::adapterLuid() const noexcept {
+    return impl_->session ? impl_->session->adapterLuid : LUID{};
+}
+
+std::string Feature18Runtime::snippetVersion() const {
+    if (impl_->session && !impl_->session->snippetVersion.empty()) {
+        return impl_->session->snippetVersion;
+    }
+    const auto dllPath = resolveSnippetDllPath();
+    if (std::filesystem::exists(dllPath)) {
+        return queryFileVersionString(dllPath.wstring());
+    }
+    return "not found";
+}
+
+std::string Feature18Runtime::runtimeStatus(bool cudaBridgeActive) const {
+    const std::string ver = snippetVersion();
+    if (impl_->failureLatched && !impl_->lastError.empty()) {
+        return "Error: " + impl_->lastError;
+    }
+    const std::string backend = cudaBridgeActive ? "CUDA-D3D12 GPU" : "D3D12 GPU";
+    if (impl_->initialized) {
+        return "Ready · DLSSNR " + ver + " · " + backend;
+    }
+    return "Standby · DLSSNR " + ver + " · " + backend;
+}
 
 void Feature18Runtime::reset() {
     std::scoped_lock executionLock(g_runtimeExecutionMutex);

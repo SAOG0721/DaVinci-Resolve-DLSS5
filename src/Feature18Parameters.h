@@ -1,9 +1,12 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <utility>
 
 namespace resolve_dlss5 {
 
@@ -11,6 +14,23 @@ enum class NrPreset : int {
     Preset1 = 1,
     Preset2 = 2,
     Preset3 = 3,
+};
+
+enum class ModelPreset : int {
+    Automatic = 0,   // DLL Default (Magpie 0.6.14 default)
+    Ht = 1,          // HT (Balanced / Standard)
+    CcSmallFp8 = 2,  // CC Small FP8 (Fast / Low VRAM)
+};
+
+enum class DiagnosticView : int {
+    Off = 0,
+    RawResidual = 1,
+    ControlledResidual = 2,
+    LightnessDelta = 3,
+    ChromaDelta = 4,
+    ProtectionWeight = 5,
+    GamutScale = 6,
+    CompressionScale = 7,
 };
 
 enum class GuidanceMode : int {
@@ -37,17 +57,20 @@ enum class InputEncoding : int {
 };
 
 struct DetailSettings {
-    float strength = 1;
-    float lightness = 1;
-    float chroma = 1;
-    float darkening = 1;
-    float brightening = 1;
-    float hueProtection = 0;
-    float darkProtection = 0;
-    float highlightProtection = 0;
-    float compression = 0;
-    float lowFrequency = 1;
-    float highFrequency = 1;
+    float strength = 1.0F;
+    float lightness = 1.0F;
+    float chroma = 1.0F;
+    float darkening = 1.0F;
+    float brightening = 1.0F;
+    float midtone = 1.0F;
+    float hueProtection = 0.0F;
+    float chromaProtection = 0.0F;
+    float darkProtection = 0.0F;
+    float highlightProtection = 0.0F;
+    float compression = 0.0F;
+    float lowFrequency = 1.0F;
+    float highFrequency = 1.0F;
+    DiagnosticView diagnosticView = DiagnosticView::Off;
     bool operator==(const DetailSettings&) const = default;
 };
 
@@ -55,8 +78,8 @@ struct NrPassSettings {
     NrPreset preset = NrPreset::Preset1;
     bool uiCorrection = false;
     int style = 0;
-    float intensity = 1, localToneStrength = 1, localStructureStrength = 1,
-          skinStructureStrength = 0;
+    float intensity = 1.0F, localToneStrength = 1.0F, localStructureStrength = 1.0F,
+          skinStructureStrength = 0.0F;
     bool useAutoMask = false;
     bool operator==(const NrPassSettings&) const = default;
 };
@@ -64,13 +87,15 @@ struct NrPassSettings {
 struct Feature18Settings {
     bool enabled = true;
     NrPreset preset = NrPreset::Preset1;
+    ModelPreset modelPreset = ModelPreset::Automatic;
+    int inferenceScalePercent = 100;
     bool uiCorrection = false;
 
     int style = 0;
     float intensity = 1.0F;
     float localToneStrength = 1.0F;
     float localStructureStrength = 1.0F;
-    float skinStructureStrength = 1.0F;
+    float skinStructureStrength = 0.0F;
     bool useAutoMask = false;
 
     InputEncoding inputEncoding = InputEncoding::Automatic;
@@ -90,6 +115,21 @@ struct Feature18Settings {
 
     bool operator==(const Feature18Settings&) const = default;
 };
+
+inline std::pair<int, int> computeInferenceExtent(int sourceWidth, int sourceHeight,
+                                                  int scalePercent) noexcept {
+    if (sourceWidth <= 0 || sourceHeight <= 0) return {sourceWidth, sourceHeight};
+    const int clamped = std::clamp(scalePercent, 25, 100);
+    if (clamped >= 100) return {sourceWidth, sourceHeight};
+    const double ratio = static_cast<double>(clamped) / 100.0;
+    const int minW = std::min(sourceWidth, 256);
+    const int minH = std::min(sourceHeight, 144);
+    int w = std::clamp(static_cast<int>(std::lround(sourceWidth * ratio)), minW, sourceWidth);
+    int h = std::clamp(static_cast<int>(std::lround(sourceHeight * ratio)), minH, sourceHeight);
+    if (w < sourceWidth && w > 2 && (w & 1) != 0) w = std::min(sourceWidth, w + 1);
+    if (h < sourceHeight && h > 2 && (h & 1) != 0) h = std::min(sourceHeight, h + 1);
+    return {w, h};
+}
 
 namespace ngx_parameter {
 

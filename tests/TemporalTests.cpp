@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>

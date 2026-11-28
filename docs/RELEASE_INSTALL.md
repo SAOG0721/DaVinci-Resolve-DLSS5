@@ -1,41 +1,66 @@
-# Resolve DLSS5 0.4.1 安装 / Installation
+Resolve DLSS5 Neural Filter 0.5.0 — 安装与卸载说明
+================================================
 
-解压后包含 `ResolveDlss5.ofx.bundle`、`Install.ps1`、`Restore.ps1` 和本说明。社区修改版 `nvngx_dlssnr.dll` 310.8.0.0 位于插件的 `Contents\Win64\runtime` 目录。
+开始前请先完全关闭 DaVinci Resolve（Resolve.exe）。
 
-## 安装
+------------------------------------------------
+方式一：脚本一键安装 / 卸载（推荐）
+------------------------------------------------
+1. 完整解压当前压缩包（不要直接在压缩软件里双击运行）。
+2. 双击运行 Install.cmd：
+   - 会自动校验插件与运行库完整性、检测 DaVinci Resolve 是否已关闭；
+   - 写入 C:\Program Files\Common Files\OFX\Plugins 时会自动弹窗请求管理员权限（UAC）；
+   - 覆盖旧版本前会自动备份旧插件并生成收据至：
+     %LOCALAPPDATA%\ResolveDlss5\Backups
+3. 如需卸载：关闭 DaVinci Resolve 后双击运行 Uninstall.cmd，只会移除本插件目录，不影响 Resolve 或其他 OFX 插件。
 
-1. 关闭 DaVinci Resolve，在解压后的 `0.4.1` 目录打开管理员 PowerShell。
-2. 使用随包运行库预览安装：
+------------------------------------------------
+方式二：手动复制安装
+------------------------------------------------
+1. 完整解压当前压缩包并关闭 DaVinci Resolve。
+2. 将压缩包中的 ResolveDlss5.ofx.bundle 整个文件夹复制到：
+   C:\Program Files\Common Files\OFX\Plugins\
+3. 启动 DaVinci Resolve，在效果库「OpenFX → DLSS Experimental」中添加「DLSS Neural Video Experimental」。
+4. 手动卸载时，关闭 Resolve 并直接删除 C:\Program Files\Common Files\OFX\Plugins\ResolveDlss5.ofx.bundle 即可。
 
-```powershell
-.\Install.ps1 -Validation
-```
+安装后的关键目录结构：
+  C:\Program Files\Common Files\OFX\Plugins\ResolveDlss5.ofx.bundle\
+    Contents\
+      LICENSE
+      THIRD_PARTY_NOTICES.md
+      package.json
+      licenses\
+      Win64\
+        ResolveDlss5.ofx
+        runtime\nvngx_dlssnr.dll   （内置 310.9.16.0 社区兼容运行库）
 
-3. 检查预览后增加 `-Apply` 安装：
+------------------------------------------------
+注意事项与进阶操作
+------------------------------------------------
+- 请保持 ResolveDlss5.ofx.bundle 内部结构完整，不要把 nvngx_dlssnr.dll 移入 Resolve 安装目录。
+- 切换自定义 / RTX 50 原版运行库：
+  可将其他兼容版本的 nvngx_dlssnr.dll 直接拖到 Install.cmd 图标上自动校验安装，
+  或在手动安装后替换 ResolveDlss5.ofx.bundle\Contents\Win64\runtime\nvngx_dlssnr.dll。
+- 回退到上一版本：
+  关闭 Resolve，在管理员 PowerShell 中运行：
+  .\installer\Restore.ps1 -Receipt "<备份目录中的 receipt.json 路径>" -Apply
+- 性能建议：
+  请在 Resolve 偏好设置中启用 CUDA GPU 处理模式以获得全 GPU 零拷贝加速；
+  运行日志位于 %LOCALAPPDATA%\ResolveDlss5\ResolveDlss5.log。
 
-```powershell
-.\Install.ps1 -Validation -Apply
-```
-
-选择其他兼容的 DLSSNR 运行库时，增加 `-RuntimeDll 'C:\path\to\nvngx_dlssnr.dll'`。安装脚本使用所选文件并记录安装收据。
-
-安装目录为 `C:\Program Files\Common Files\OFX\Plugins\ResolveDlss5.ofx.bundle`。脚本备份原插件并输出 `receipt.json` 路径，请保留收据。重启 Resolve，从效果库添加 **DLSS Neural Video Experimental**。
-
-## 回退
-
-关闭 Resolve，在管理员 PowerShell 中使用本次安装收据预览，检查后增加 `-Apply`：
-
-```powershell
-.\Restore.ps1 -Receipt 'C:\path\to\receipt.json'
-.\Restore.ps1 -Receipt 'C:\path\to\receipt.json' -Apply
-```
-
-## English
-
-The plugin includes the community-modified `nvngx_dlssnr.dll` 310.8.0.0 in `Contents\Win64\runtime`. Close Resolve and open administrator PowerShell in the extracted `0.4.1` directory.
-
-Preview with `Install.ps1 -Validation`, then add `-Apply` to install. To select another compatible DLSSNR runtime, add `-RuntimeDll <path>`.
-
-The installer backs up the previous bundle and prints a `receipt.json` path. Keep the receipt and restart Resolve. To restore, close Resolve and preview with `Restore.ps1 -Receipt <receipt>`, then add `-Apply` in administrator PowerShell.
-
-功能与参数用法 / Features and controls: [GitHub README](https://github.com/SAOG0721/DaVinci-Resolve-DLSS5).
+================================================
+English Summary
+================================================
+Close DaVinci Resolve completely before installing or uninstalling.
+- One-Click (Recommended): Extract the entire archive and double-click Install.cmd
+  (verifies plugin/runtime integrity, checks if Resolve is running, auto-elevates via UAC,
+  and backs up any existing bundle under %LOCALAPPDATA%\ResolveDlss5\Backups).
+  Double-click Uninstall.cmd to cleanly remove ResolveDlss5.ofx.bundle.
+- Manual Install: Copy the entire extracted "ResolveDlss5.ofx.bundle" folder into:
+  C:\Program Files\Common Files\OFX\Plugins\
+- Custom / RTX 50 NVIDIA original runtime: Drag a compatible nvngx_dlssnr.dll onto Install.cmd,
+  or replace ResolveDlss5.ofx.bundle\Contents\Win64\runtime\nvngx_dlssnr.dll after copying.
+- Rollback: Close Resolve and run in Administrator PowerShell:
+  .\installer\Restore.ps1 -Receipt "<path-to-receipt.json>" -Apply
+- Launch Resolve and add OpenFX -> DLSS Experimental -> DLSS Neural Video Experimental.
+  More details: https://github.com/SAOG0721/DaVinci-Resolve-DLSS5

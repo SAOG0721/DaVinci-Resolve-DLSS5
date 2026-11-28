@@ -4,6 +4,10 @@
 /.vs/
 /CMakeUserPresets.json
 /docs/todos/
+/tests/results/
+*.user
+*.pyc
+__pycache__/
 
 # Source archives must never contain build products or proprietary runtimes.
 *.dll
@@ -15,10 +19,3 @@
 *.pdb
 *.zip
 *.7z
-
-/tests/results/
-__pycache__/
-*.pyc
-*.exr
-*.mp4
-*.mov

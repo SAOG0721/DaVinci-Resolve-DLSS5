@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <array>
@@ -14,14 +14,17 @@ using Rgba8 = std::array<std::uint8_t, 4>;
 struct ControlMetrics {
     float deltaL = 0, deltaC = 0, protection = 1, compression = 1, gamut = 1;
 };
-// CPU reference is also the initial CPU OFX production bridge. RGB math is
-// unassociated. The host base and alpha never pass through the neural codec.
+// CPU reference is also the CPU OFX fallback bridge. RGB math is unassociated.
+// The host base and alpha never pass through the neural codec.
 Rgb encodeNeuralProxy(Rgb host, const Feature18Settings& settings) noexcept;
 Rgb decodeNeuralProxy(Rgb proxy, const Feature18Settings& settings) noexcept;
 Rgba8 quantizeNeuralProxy(Rgb proxy) noexcept;
 Rgb unpackProxy(Rgba8 pixel) noexcept;
+Rgb finalizeSdrColor(Rgb color, float* gamutScale = nullptr) noexcept;
 Rgb controlProxy(Rgb original, Rgb neural, const DetailSettings& settings,
                  ControlMetrics* metrics = nullptr) noexcept;
+Rgb diagnosticPixel(Rgb original, Rgb rawNeural, Rgb controlled, const ControlMetrics& metrics,
+                    DiagnosticView view) noexcept;
 Rgb netHostCorrection(Rgb baseline, Rgb controlled, const Feature18Settings& settings) noexcept;
 void controlFrame(std::span<const Rgba8> baseline, std::span<const Rgba8> neural, int width,
                   int height, const DetailSettings& settings, std::vector<Rgb>& controlled,

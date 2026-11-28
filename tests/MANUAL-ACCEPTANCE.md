@@ -13,3 +13,7 @@ Use a new test project or a copy. Add **DLSS Neural Video Experimental** manuall
 On failures, keep `%LOCALAPPDATA%\ResolveDlss5\ResolveDlss5.log`, Resolve logs, timestamps and reproduction settings. GPU cancellation/device-loss recovery is incomplete. Use the receipt produced by your installation to preview rollback with `Restore-Development.ps1 -Receipt <path>`; close Resolve and add `-Apply` in administrator PowerShell to restore. A receipt from a different installation is not interchangeable.
 
 The current validation evidence covers standalone tests and native parameter round trips. The r5 headless attempt produced no OFX-rendered frame or output file. Full timeline NR/export and real-content performance acceptance remain pending.
+
+## 本机当前安装
+
+已安装 0.4.0 revision 6（短标签），插件 SHA256 6444F98ED2A5A6C51BCAB5FA6026D9D8CB218F97B428207C413499C369AD2C49。本次回退收据：`C:\Users\81443\AppData\Local\ResolveDlss5\Backups\20261004-001429-ee8b3a846d4143859759cc9f78cc20cc\receipt.json`，恢复此前 r5。关闭 Resolve 后先运行 Restore 默认预览；确认后加 Apply。真实面板、Render 与导出仍由手测确认。

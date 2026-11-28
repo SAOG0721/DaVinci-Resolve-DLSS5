@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 #include "TemporalGpu.h"
 
 #include <Windows.h>
@@ -63,8 +63,8 @@ struct TemporalGpu::Impl {
     HANDLE event = nullptr;
     std::uint64_t value = 0, pending = 0;
     int width = 0, height = 0, index = 0;
-    bool failed = false, lowAllocated = false;
-    GpuResourcePool::Lease current, guide, motion, output, readback;
+    bool failed = false, lowAllocated = false, gpuOnlyAllocated = false;
+    GpuResourcePool::Lease current, guide, motion, output, readback, dummyMotion;
     std::array<GpuResourcePool::Lease, 2> histories, guides;
     GpuResourcePool::Lease low, lowGuide;
     ~Impl() {
@@ -118,14 +118,53 @@ struct TemporalGpu::Impl {
         compile(kTemporalmainBytecode, sizeof(kTemporalmainBytecode), main);
         compile(kTemporalreduceBytecode, sizeof(kTemporalreduceBytecode), reduce);
     }
+    void allocateGpuOnly(int w, int h, bool lowMode) {
+        if (width == w && height == h && (!lowMode || lowAllocated) && histories[0].get() &&
+            guides[0].get() && dummyMotion.get()) {
+            return;
+        }
+        histories = {};
+        guides = {};
+        low = {};
+        lowGuide = {};
+        dummyMotion = {};
+        const auto count = static_cast<std::uint64_t>(w) * h;
+        auto acquire = [&](std::uint64_t bytes, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state,
+                           bool writable = false) {
+            return pool->acquire(buffer(bytes, writable), heap, D3D12_HEAP_FLAG_NONE, state);
+        };
+        for (int i = 0; i < 2; ++i) {
+            histories[i] = acquire(count * 16, D3D12_HEAP_TYPE_DEFAULT,
+                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+            guides[i] = acquire(count * 4, D3D12_HEAP_TYPE_DEFAULT,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+        }
+        const auto lc = lowMode ? static_cast<std::uint64_t>((w + 1) / 2) * ((h + 1) / 2) : 1;
+        low = acquire(lc * 16, D3D12_HEAP_TYPE_DEFAULT,
+                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+        lowGuide = acquire(lc * 16, D3D12_HEAP_TYPE_DEFAULT,
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+        dummyMotion = acquire(64, D3D12_HEAP_TYPE_DEFAULT,
+                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+        width = w;
+        height = h;
+        index = 0;
+        lowAllocated = lowMode;
+        gpuOnlyAllocated = true;
+    }
     void allocate(int w, int h, bool lowMode) {
-        if (width == w && height == h && (!lowMode || lowAllocated)) return;
+        if (width == w && height == h && (!lowMode || lowAllocated) && !gpuOnlyAllocated &&
+            current.get()) {
+            return;
+        }
+        gpuOnlyAllocated = false;
         // Only completed leases reach the pool. Size changes replace all state.
         current = {};
         guide = {};
         motion = {};
         output = {};
         readback = {};
+        dummyMotion = {};
         histories = {};
         guides = {};
         low = {};
@@ -336,5 +375,97 @@ TemporalGpuResult TemporalGpu::process(int w, int h, const Feature18Settings& co
     stats.rejected = count - stats.accepted;
     stats.bytes = p.pool->stats().bytes;
     return stats;
+}
+
+void TemporalGpu::resetHistory() {
+    auto& p = *impl_;
+    p.index = 0;
+}
+
+void TemporalGpu::recordGpu(ID3D12GraphicsCommandList* cmd, int w, int h,
+                            const AntiFlickerSettings& settings, ID3D12Resource* currentDeltaBuf,
+                            ID3D12Resource* guideBuf, ID3D12Resource* motionBuf,
+                            ID3D12Resource* deltaOutBuf, float weight, double dt,
+                            bool resetHistory, ID3D12Fence* externalFence,
+                            std::uint64_t fenceValue) {
+    auto& p = *impl_;
+    const bool lowMode = settings.mode == AntiFlickerMode::LowFrequency;
+    p.allocateGpuOnly(w, h, lowMode);
+    if (resetHistory) {
+        weight = 0.0f;
+    }
+
+    auto emitBarrier = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES before,
+                           D3D12_RESOURCE_STATES after) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = res;
+        b.Transition.StateBefore = before;
+        b.Transition.StateAfter = after;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        cmd->ResourceBarrier(1, &b);
+    };
+    auto emitLeaseBarrier = [&](GpuResourcePool::Lease& lease, D3D12_RESOURCE_STATES before,
+                                D3D12_RESOURCE_STATES after) {
+        emitBarrier(lease.get(), before, after);
+        lease.state(after);
+    };
+
+    cmd->SetComputeRootSignature(p.root.Get());
+    const int next = 1 - p.index;
+    ID3D12Resource* motRes = motionBuf ? motionBuf : p.dummyMotion.get();
+    ID3D12Resource* reads[] = {currentDeltaBuf,        guideBuf,     motRes,
+                               p.histories[p.index].get(), p.guides[p.index].get(),
+                               p.low.get(),            p.lowGuide.get()};
+    ID3D12Resource* writes[] = {deltaOutBuf, p.histories[next].get(), p.guides[next].get(),
+                                p.low.get(), p.lowGuide.get()};
+    for (int i = 0; i < 7; ++i)
+        cmd->SetComputeRootShaderResourceView(i, reads[i]->GetGPUVirtualAddress());
+    for (int i = 0; i < 5; ++i)
+        cmd->SetComputeRootUnorderedAccessView(i + 7, writes[i]->GetGPUVirtualAddress());
+
+    struct Constants {
+        UINT w, h, mode, useMotion;
+        float weight, seconds, strength;
+        UINT padding;
+    } constants{static_cast<UINT>(w),
+                static_cast<UINT>(h),
+                static_cast<UINT>(settings.mode),
+                needsTemporalMotion(settings.mode) && motionBuf != nullptr ? 1U : 0U,
+                weight,
+                static_cast<float>(dt),
+                settings.strength,
+                0};
+    cmd->SetComputeRoot32BitConstants(12, 8, &constants, 0);
+
+    constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                   uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    emitLeaseBarrier(p.histories[next], read, uav);
+    emitLeaseBarrier(p.guides[next], read, uav);
+    if (lowMode) {
+        emitLeaseBarrier(p.low, read, uav);
+        emitLeaseBarrier(p.lowGuide, read, uav);
+        cmd->SetPipelineState(p.reduce.Get());
+        cmd->Dispatch(((w + 1) / 2 + 7) / 8, ((h + 1) / 2 + 7) / 8, 1);
+        emitLeaseBarrier(p.low, uav, read);
+        emitLeaseBarrier(p.lowGuide, uav, read);
+    }
+    cmd->SetPipelineState(p.main.Get());
+    cmd->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+    emitLeaseBarrier(p.histories[next], uav, read);
+    emitLeaseBarrier(p.guides[next], uav, read);
+
+    D3D12_RESOURCE_BARRIER uavBar{};
+    uavBar.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uavBar.UAV.pResource = deltaOutBuf;
+    cmd->ResourceBarrier(1, &uavBar);
+
+    if (externalFence && fenceValue > 0) {
+        for (auto* lease : {&p.histories[0], &p.histories[1], &p.guides[0], &p.guides[1], &p.low,
+                            &p.lowGuide, &p.dummyMotion}) {
+            lease->submitted(externalFence, fenceValue);
+        }
+    }
+    p.index = next;
 }
 }  // namespace resolve_dlss5

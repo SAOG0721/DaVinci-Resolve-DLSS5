@@ -195,14 +195,25 @@ def action(name, effect=None, inputs=None, outputs=None):
     return status
 effect = handle()
 put(effect, 'OfxPropType', b'OfxTypeImageEffect')
-put(effect, 'OfxImageEffectPropContext', b'OfxImageEffectContextFilter')
+put(effect, 'OfxImageEffectPropContext', b'OfxImageEffectContextGeneral')
 action('OfxActionLoad')
 action('OfxActionDescribe', effect)
-describe = handle({'OfxImageEffectPropContext': [b'OfxImageEffectContextFilter']})
+describe = handle({'OfxImageEffectPropContext': [b'OfxImageEffectContextGeneral']})
 action('OfxImageEffectActionDescribeInContext', effect, describe)
 af = objects[params['nrAntiFlickerMode']]
 assert af['OfxParamPropChoiceOption'] == [b'Off', b'Static', b'Flow', b'Flow+', b'Low Frequency']
 assert af['OfxParamPropDefault'] == [0]
+# v0.5.0 clean UI & Option A compatibility checks
+assert objects[params['nrColorSpace']]['OfxParamPropChoiceOption'] == [
+    b'sRGB', b'Rec.709 (Gamma 2.4)', b'Rec.2020 PQ', b'Rec.2020 HLG', b'Linear Rec.709', b'Linear Rec.2020']
+assert objects[params['nrModelPreset']]['OfxParamPropChoiceOption'] == [
+    b'Automatic (DLL Default)', b'HT (Standard)', b'CC Small FP8 (Fast)']
+assert objects[params['nrSkinStructure']]['OfxParamPropDefault'] == [0.0]
+assert objects[params['nrInferenceScale']]['OfxParamPropDefault'] == [100]
+assert objects[params['nrSplitPosition']]['OfxParamPropDefault'] == [0.5]
+assert len(objects[params['nrDiagnosticView']]['OfxParamPropChoiceOption']) == 8
+for legacy_id in ('nrInputEncoding', 'nrPreset', 'nrPass2Preset', 'nrPass3Preset', 'nrShowAdvanced', 'nrMotionStatus'):
+    assert legacy_id in params and objects[params[legacy_id]].get('OfxParamPropSecret') == [1], legacy_id
 action('OfxActionCreateInstance', effect)
 def change(name, value):
     values[params[name]] = value
@@ -259,8 +270,8 @@ assert objects[params['nrAmdFlowQuality']]['OfxParamPropSecret'] == [0]
 render(22.)
 change('nrTemporalFlowMethod', 1)
 codec_outputs = []
-for encoding in (1, 4, 3, 5, 2, 6):
-    change('nrInputEncoding', encoding)
+for cs_idx, encoding in ((0, 1), (1, 4), (2, 3), (3, 5), (4, 2), (5, 6)):
+    change('nrColorSpace', cs_idx)
     for i in range(w*h):
         for c in range(3):
             source[i*4+c] = (-.015 if c == 1 and i % 11 == 0 else 2.+(i % 71)/30) if encoding in (2, 6) else .12+.65*((i*17+c*7)%83)/83
@@ -272,9 +283,6 @@ for encoding in (1, 4, 3, 5, 2, 6):
         value = render(31.)
         if encoding in (2, 6):
             assert max(value[0::4]) > 1, 'HDR superwhite was clipped'
-        # The model may legitimately change a negative input to positive. Check
-        # the temporal stage against its actual unfiltered NR result instead of
-        # prescribing the model's output sign.
         change('nrAntiFlickerMode', 0)
         raw_nr = render(31.)
         change('nrAntiFlickerMode', mode)
@@ -283,8 +291,101 @@ for encoding in (1, 4, 3, 5, 2, 6):
             assert max(abs(a-b) for a, b in zip(cold, raw_nr)) < 2e-5, 'Cold AF changed the current NR correction'
         codec_outputs.append({'Encoding': encoding, 'Mode': mode, 'FiniteAndAlphaPreserved': True,
             'RawNrMinGreen': min(raw_nr[1::4]), 'TemporalMinGreen': min(value[1::4])})
+# Verify Split View + Diagnostic View (bypasses AF)
+change('nrColorSpace', 0)
+change('nrExternalMotion', 0)
+change('nrAntiFlickerMode', 0)
+change('nrOutputView', 2)
+change('nrSplitPosition', 0.5)
+assert objects[params['nrSplitPosition']]['OfxParamPropSecret'] == [0]
+split_out = render(40.)
+assert split_out[0:3] == list(source)[0:3], 'Left side of Split View should match Original'
+change('nrOutputView', 0)
+change('nrDiagnosticView', 1)
+diag_out = render(40.)
+assert all(0.0 <= v <= 1.0 for i, v in enumerate(diag_out) if i % 4 != 3), 'Diagnostic view out of [0,1]'
+change('nrDiagnosticView', 0)
 change('nrResidualStrength', 0.)
 assert render(11.) == list(source), 'Strength zero retains old correction'
+
+# --- Real CUDA=1 OFX render regression test (reproduces Resolve Edit drag-out with NVOF + zero-copy) ---
+change('nrResidualStrength', 1.)
+nvcuda = C.WinDLL('nvcuda.dll')
+assert nvcuda.cuInit(0) == 0
+cu_dev = C.c_int()
+assert nvcuda.cuDeviceGet(C.byref(cu_dev), 0) == 0
+cu_ctx = P()
+assert nvcuda.cuCtxCreate_v2(C.byref(cu_ctx), 0, cu_dev) == 0
+cu_stream = P()
+assert nvcuda.cuStreamCreate(C.byref(cu_stream), 0) == 0
+nbytes = w * h * 16
+d_src, d_dst = C.c_uint64(), C.c_uint64()
+assert nvcuda.cuMemAlloc_v2(C.byref(d_src), C.c_size_t(nbytes)) == 0
+assert nvcuda.cuMemAlloc_v2(C.byref(d_dst), C.c_size_t(nbytes)) == 0
+assert nvcuda.cuMemcpyHtoD_v2(d_src, C.byref(source), C.c_size_t(nbytes)) == 0
+cuda_mode = [True]
+orig_image = image
+def cuda_image(clip, time, region, out):
+    if not cuda_mode[0]:
+        return orig_image(clip, time, region, out)
+    name = objects[clip]['OfxPropName'][0].decode()
+    fetches.append([name, time])
+    ptr = d_dst.value if name == 'Output' else d_src.value
+    value = handle()
+    for key, item in {'OfxPropType': b'OfxTypeImage', 'OfxImageEffectPropPixelDepth': b'OfxBitDepthFloat',
+        'OfxImageEffectPropComponents': b'OfxImageComponentRGBA', 'OfxImageEffectPropPreMultiplication': b'OfxImageAlphaUnPremultiplied',
+        'OfxImagePropBounds': [0, 0, w, h], 'OfxImagePropRegionOfDefinition': [0, 0, w, h],
+        'OfxImagePropData': ptr, 'OfxImagePropRowBytes': w*16,
+        'OfxImagePropPixelAspectRatio': 1., 'OfxImagePropField': b'OfxFieldNone',
+        'OfxImageEffectPropRenderScale': [1., 1.], 'OfxImagePropUniqueIdentifier': f'cuda-{name}-{time}'.encode()}.items():
+        put(value, key, item)
+    out[0] = value
+    return 0
+# Patch clipGetImage in ImageEffectSuite for CUDA device pointers
+ie_suite_ptr = suites[b'OfxImageEffectSuite', 1]
+ie_fields = re.findall(r'\(\*(\w+)\)', (args.sdk / 'ofxImageEffect.h').read_text())
+ie_cls = type('ofxImageEffectSuitePatch', (C.Structure,), {'_fields_': [(f, P) for f in ie_fields]})
+ie_struct = ie_cls.from_address(ie_suite_ptr)
+ie_struct.clipGetImage = cb([P, D, P, PP], cuda_image)
+
+for flow_method in (2, 0):  # 2 = GPU-native NVOF, 0 = Zero-copy CudaD3D12Bridge
+    change('nrOpticalFlowMethod', flow_method)
+    for t_offset in (0., 1.):  # Two sequential frames to exercise prevProxy reuse
+        cuda_props = handle({'OfxPropTime': [50. + flow_method * 10. + t_offset],
+            'OfxImageEffectPropRenderWindow': [0, 0, w, h],
+            'OfxImageEffectPropRenderScale': [1., 1.], 'OfxImageEffectPropFieldToRender': [b'OfxFieldNone'],
+            'OfxImageEffectPropInteractiveRenderStatus': [0], 'OfxImageEffectPropSequentialRenderStatus': [1],
+            'OfxImageEffectPropCudaEnabled': [1], 'OfxImageEffectPropCudaStream': [cu_stream.value]})
+        action('OfxImageEffectActionRender', effect, cuda_props)
+        assert nvcuda.cuStreamSynchronize(cu_stream) == 0
+        cuda_out = (C.c_float * (w * h * 4))()
+        assert nvcuda.cuMemcpyDtoH_v2(C.byref(cuda_out), d_dst, C.c_size_t(nbytes)) == 0
+        assert all(math.isfinite(v) for v in cuda_out), f'CUDA flow={flow_method} non-finite output'
+        assert list(cuda_out)[3::4] == list(source)[3::4], f'CUDA flow={flow_method} alpha modified'
+
+# Exercise CUDA=1 + GPU-native NVOF + GPU-native Anti-flicker (Flow+)
+change('nrOpticalFlowMethod', 2)
+change('nrAntiFlickerMode', 3)  # Flow+
+change('nrAntiFlickerStrength', 0.8)
+for t_af in (90., 91.):
+    cuda_props = handle({'OfxPropTime': [t_af], 'OfxImageEffectPropRenderWindow': [0, 0, w, h],
+        'OfxImageEffectPropRenderScale': [1., 1.], 'OfxImageEffectPropFieldToRender': [b'OfxFieldNone'],
+        'OfxImageEffectPropInteractiveRenderStatus': [0], 'OfxImageEffectPropSequentialRenderStatus': [1],
+        'OfxImageEffectPropCudaEnabled': [1], 'OfxImageEffectPropCudaStream': [cu_stream.value]})
+    action('OfxImageEffectActionRender', effect, cuda_props)
+    assert nvcuda.cuStreamSynchronize(cu_stream) == 0
+    cuda_out = (C.c_float * (w * h * 4))()
+    assert nvcuda.cuMemcpyDtoH_v2(C.byref(cuda_out), d_dst, C.c_size_t(nbytes)) == 0
+    assert all(math.isfinite(v) for v in cuda_out), 'CUDA NVOF + Flow+ non-finite output'
+    assert list(cuda_out)[3::4] == list(source)[3::4], 'CUDA NVOF + Flow+ alpha modified'
+change('nrAntiFlickerMode', 0)
+
+cuda_mode[0] = False
+nvcuda.cuMemFree_v2(d_dst)
+nvcuda.cuMemFree_v2(d_src)
+nvcuda.cuStreamDestroy_v2(cu_stream)
+nvcuda.cuCtxDestroy_v2(cu_ctx)
+
 action('OfxActionDestroyInstance', effect)
 action('OfxActionUnload')
 assert hashlib.sha256(args.plugin.read_bytes()).hexdigest().upper() == plugin_hash, 'Candidate changed during verification'

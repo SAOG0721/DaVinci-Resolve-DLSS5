@@ -1,13 +1,12 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 #include "TimelineProcessor.h"
-
-#include <Windows.h>
-#include <bcrypt.h>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+
+#include "FastHash.h"
 
 namespace resolve_dlss5 {
 TimelineProcessor::TimelineProcessor(std::size_t budget) : budget_(budget) {}
@@ -40,29 +39,23 @@ TimelineProcessor::Signature TimelineProcessor::signature(double time, const Cpu
     value.settings.hdrTransferStrength = 1;
     for (int i = std::max(0, value.settings.passCount - 1); i < 2; ++i)
         value.settings.additionalPasses[i] = {};
-    const std::size_t bytes = frame.pixels.size() * sizeof(float);
-    if (bytes > std::numeric_limits<ULONG>::max())
-        throw std::invalid_argument("Current image is too large to fingerprint");
-    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
-                   reinterpret_cast<PUCHAR>(const_cast<float*>(frame.pixels.data())),
-                   static_cast<ULONG>(bytes), value.digest.data(), 32) < 0)
-        throw std::runtime_error("Cannot fingerprint current source image");
+
+    const auto srcHash = fastHashSpan(std::span<const float>(frame.pixels));
+    std::copy(srcHash.begin(), srcHash.end(), value.digest.begin());
+
     if (!frame.referencePixels.empty() && frame.referencePixels.size() != frame.pixels.size())
         throw std::invalid_argument("Invalid optical flow reference image");
     if (!frame.motion.empty() &&
         frame.motion.size() != static_cast<std::size_t>(frame.width) * frame.height * 2)
         throw std::invalid_argument("Invalid dense external motion extent");
-    auto fingerprint = [&](const std::vector<float>& pixels, std::size_t offset) {
-        if (pixels.empty()) return;
-        const auto count = pixels.size() * sizeof(float);
-        if (count > std::numeric_limits<ULONG>::max() ||
-            BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
-                       reinterpret_cast<PUCHAR>(const_cast<float*>(pixels.data())),
-                       static_cast<ULONG>(count), value.digest.data() + offset, 32) < 0)
-            throw std::runtime_error("Cannot fingerprint optical flow inputs");
-    };
-    fingerprint(frame.referencePixels, 32);
-    fingerprint(frame.motion, 64);
+    if (!frame.referencePixels.empty()) {
+        const auto refHash = fastHashSpan(std::span<const float>(frame.referencePixels));
+        std::copy(refHash.begin(), refHash.end(), value.digest.begin() + 32);
+    }
+    if (!frame.motion.empty()) {
+        const auto motHash = fastHashSpan(std::span<const float>(frame.motion));
+        std::copy(motHash.begin(), motHash.end(), value.digest.begin() + 64);
+    }
     return value;
 }
 void TimelineProcessor::invalidate() {
@@ -94,8 +87,6 @@ TimelineProcessor::Output TimelineProcessor::render(double time, const CpuFrame&
                         committed_->digest.begin()));
         const bool resetHistory = !continuous;
         if (resetHistory) ++stats_.historyResets;
-        // Evaluate owns the actual Reset flag. Do not destroy/recreate Feature
-        // resources for every seek when an ordinary model-history reset suffices.
         auto result = std::make_shared<std::vector<float>>(evaluate(frame, resetHistory));
         ++stats_.evaluatedFrames;
         if (result->size() != frame.pixels.size())

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 namespace resolve_dlss5 {
 inline constexpr char kTemporalShader[]=R"hlsl(
@@ -101,7 +101,7 @@ void main(uint3 id:SV_DispatchThreadID){
             float oldSupport=saturate(old.a-1);
             float memory=exp(-Seconds/(observed>oldSupport?.06:.18))*q;
             support=lerp(observed,oldSupport,memory);
-            if(oldSupport<=.001||(observed>0&&dot(current,old.rgb)<0)){result=current;support=observed;}
+            if(oldSupport<=.001||(observed>0&&dot(current,old.rgb)<0)){result=current;support=observed*(1-exp(-Seconds/.06)*q);}
             else result=lerp(safe,current,(1-Weight*q)*observed);
         }else result=lerp(current,safe,Weight*q);
     }

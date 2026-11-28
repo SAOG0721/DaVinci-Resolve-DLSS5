@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 #include "AmdFlow.h"
 
 #include <Windows.h>
@@ -14,6 +14,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "ParallelRows.h"
+
 namespace resolve_dlss5 {
 using Microsoft::WRL::ComPtr;
 std::vector<float> densifyFlow(std::span<const int16_t> sparse, int sw, int sh, int w, int h,
@@ -22,23 +24,27 @@ std::vector<float> densifyFlow(std::span<const int16_t> sparse, int sw, int sh, 
         sparse.size() != static_cast<std::size_t>(sw) * sh * 2)
         throw std::invalid_argument("Invalid sparse motion field");
     std::vector<float> result(static_cast<std::size_t>(w) * h * 2);
-    auto sample = [&](int x, int y, int c) {
+    auto sample = [&](int x, int y, int c) noexcept {
         return static_cast<float>(sparse[(static_cast<std::size_t>(std::clamp(y, 0, sh - 1)) * sw +
                                           std::clamp(x, 0, sw - 1)) *
                                              2 +
                                          c]);
     };
-    for (int y = 0; y < h; ++y)
+    parallelRows(h, static_cast<std::size_t>(w) * h, [&](int y) noexcept {
+        const float py = (y + .5f) / grid - .5f;
+        const int iy = static_cast<int>(std::floor(py));
+        const float fy = py - iy;
         for (int x = 0; x < w; ++x) {
-            const float px = (x + .5f) / grid - .5f, py = (y + .5f) / grid - .5f;
-            const int ix = static_cast<int>(std::floor(px)), iy = static_cast<int>(std::floor(py));
-            const float fx = px - ix, fy = py - iy;
+            const float px = (x + .5f) / grid - .5f;
+            const int ix = static_cast<int>(std::floor(px));
+            const float fx = px - ix;
             for (int c = 0; c < 2; ++c)
                 result[(static_cast<std::size_t>(y) * w + x) * 2 + c] =
                     std::lerp(std::lerp(sample(ix, iy, c), sample(ix + 1, iy, c), fx),
                               std::lerp(sample(ix, iy + 1, c), sample(ix + 1, iy + 1, c), fx), fy) *
                     (c == 0 ? sx : sy);
         }
+    });
     return result;
 }
 namespace {
@@ -117,23 +123,27 @@ struct AmdFlow::Impl {
            "Allocate AMD optical flow buffer");
         return resource;
     }
-    void initialize(int w, int h, int q) {
+    void initialize(int w, int h, int q, ID3D12Device* externalDevice) {
         width = w;
         height = h;
         quality = q;
         iw = q == 0 ? (w + 1) / 2 : w;
         ih = q == 0 ? (h + 1) / 2 : h;
-        ComPtr<IDXGIFactory6> factory;
-        hr(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "Create AMD OF adapter factory");
-        for (UINT index = 0;; ++index) {
-            ComPtr<IDXGIAdapter1> adapter;
-            if (factory->EnumAdapters1(index, &adapter) == DXGI_ERROR_NOT_FOUND) break;
-            DXGI_ADAPTER_DESC1 desc{};
-            adapter->GetDesc1(&desc);
-            if (desc.VendorId == 0x10DE && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
-                SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0,
-                                            IID_PPV_ARGS(&device))))
-                break;
+        if (externalDevice) {
+            device = externalDevice;
+        } else {
+            ComPtr<IDXGIFactory6> factory;
+            hr(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "Create AMD OF adapter factory");
+            for (UINT index = 0;; ++index) {
+                ComPtr<IDXGIAdapter1> adapter;
+                if (factory->EnumAdapters1(index, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_ADAPTER_DESC1 desc{};
+                adapter->GetDesc1(&desc);
+                if (desc.VendorId == 0x10DE && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+                    SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0,
+                                                IID_PPV_ARGS(&device))))
+                    break;
+            }
         }
         if (!device)
             throw std::runtime_error("No compatible NVIDIA D3D12 device for AMD optical flow");
@@ -192,23 +202,37 @@ struct AmdFlow::Impl {
         void* mapped = nullptr;
         D3D12_RANGE noRead{0, 0};
         hr(upload->Map(0, &noRead, &mapped), "Map AMD OF color upload");
-        for (int y = 0; y < ih; ++y)
-            for (int x = 0; x < iw; ++x) {
-                unsigned sum[4]{};
-                unsigned count = 0;
-                const int x0 = x * width / iw, x1 = std::max(x0 + 1, (x + 1) * width / iw),
-                          y0 = y * height / ih, y1 = std::max(y0 + 1, (y + 1) * height / ih);
-                for (int yy = y0; yy < y1; ++yy)
-                    for (int xx = x0; xx < x1; ++xx) {
-                        for (int c = 0; c < 4; ++c)
-                            sum[c] += pixels[(static_cast<std::size_t>(yy) * width + xx) * 4 + c];
-                        ++count;
-                    }
-                for (int c = 0; c < 4; ++c)
-                    static_cast<unsigned char*>(
-                        mapped)[static_cast<std::size_t>(y) * colorFootprint.Footprint.RowPitch +
-                                x * 4 + c] = static_cast<unsigned char>(sum[c] / count);
-            }
+        auto* mappedBytes = static_cast<unsigned char*>(mapped);
+        if (iw == width && ih == height) {
+            parallelRows(ih, static_cast<std::size_t>(iw) * ih, [&](int y) noexcept {
+                std::memcpy(mappedBytes + static_cast<std::size_t>(y) * colorFootprint.Footprint.RowPitch,
+                            pixels.data() + static_cast<std::size_t>(y) * width * 4,
+                            static_cast<std::size_t>(width) * 4);
+            });
+        } else {
+            parallelRows(ih, static_cast<std::size_t>(iw) * ih, [&](int y) noexcept {
+                std::vector<unsigned char> rowBuf(static_cast<std::size_t>(iw) * 4);
+                const int y0 = y * height / ih;
+                const int y1 = std::max(y0 + 1, (y + 1) * height / ih);
+                for (int x = 0; x < iw; ++x) {
+                    unsigned sum[4]{};
+                    unsigned count = 0;
+                    const int x0 = x * width / iw;
+                    const int x1 = std::max(x0 + 1, (x + 1) * width / iw);
+                    for (int yy = y0; yy < y1; ++yy)
+                        for (int xx = x0; xx < x1; ++xx) {
+                            const auto idx = (static_cast<std::size_t>(yy) * width + xx) * 4;
+                            for (int c = 0; c < 4; ++c) sum[c] += pixels[idx + c];
+                            ++count;
+                        }
+                    for (int c = 0; c < 4; ++c)
+                        rowBuf[static_cast<std::size_t>(x) * 4 + c] =
+                            static_cast<unsigned char>(sum[c] / count);
+                }
+                std::memcpy(mappedBytes + static_cast<std::size_t>(y) * colorFootprint.Footprint.RowPitch,
+                            rowBuf.data(), rowBuf.size());
+            });
+        }
         upload->Unmap(0, nullptr);
         hr(allocator->Reset(), "Reset AMD OF allocator");
         hr(list->Reset(allocator.Get(), nullptr), "Reset AMD OF list");
@@ -268,36 +292,48 @@ struct AmdFlow::Impl {
             std::memcpy(sparse.data() + static_cast<std::size_t>(y) * sw * 2,
                         static_cast<unsigned char*>(mapped) +
                             static_cast<std::size_t>(y) * motionFootprint.Footprint.RowPitch,
-                        sw * 4);
+                        static_cast<std::size_t>(sw) * 4);
         D3D12_RANGE none{0, 0};
         readback->Unmap(0, &none);
         auto dense = densifyFlow(sparse, sw, sh, iw, ih, 8, static_cast<float>(width) / iw,
                                  static_cast<float>(height) / ih);
         if (iw == width && ih == height) return dense;
         std::vector<float> result(static_cast<std::size_t>(width) * height * 2);
-        for (int y = 0; y < height; ++y)
+        parallelRows(height, static_cast<std::size_t>(width) * height, [&](int y) noexcept {
+            const float py = (y + .5f) * ih / height - .5f;
+            const int iy = static_cast<int>(std::floor(py));
+            const float fy = py - iy;
+            auto sample = [&](int xx, int yy, int c) noexcept {
+                return dense[(static_cast<std::size_t>(std::clamp(yy, 0, ih - 1)) * iw +
+                              std::clamp(xx, 0, iw - 1)) *
+                                 2 +
+                             c];
+            };
             for (int x = 0; x < width; ++x) {
-                float px = (x + .5f) * iw / width - .5f, py = (y + .5f) * ih / height - .5f;
-                int ix = static_cast<int>(std::floor(px)), iy = static_cast<int>(std::floor(py));
-                auto sample = [&](int xx, int yy, int c) {
-                    return dense[(static_cast<std::size_t>(std::clamp(yy, 0, ih - 1)) * iw +
-                                  std::clamp(xx, 0, iw - 1)) *
-                                     2 +
-                                 c];
-                };
+                const float px = (x + .5f) * iw / width - .5f;
+                const int ix = static_cast<int>(std::floor(px));
+                const float fx = px - ix;
                 for (int c = 0; c < 2; ++c)
-                    result[(static_cast<std::size_t>(y) * width + x) * 2 + c] = std::lerp(
-                        std::lerp(sample(ix, iy, c), sample(ix + 1, iy, c), px - ix),
-                        std::lerp(sample(ix, iy + 1, c), sample(ix + 1, iy + 1, c), px - ix),
-                        py - iy);
+                    result[(static_cast<std::size_t>(y) * width + x) * 2 + c] =
+                        std::lerp(std::lerp(sample(ix, iy, c), sample(ix + 1, iy, c), fx),
+                                  std::lerp(sample(ix, iy + 1, c), sample(ix + 1, iy + 1, c), fx),
+                                  fy);
             }
+        });
         return result;
     }
 };
 AmdFlow::AmdFlow() = default;
 AmdFlow::~AmdFlow() {
     if (impl_ && impl_->inFlight()) impl_.release();
-}  // Quarantine instead of freeing resources still in use.
+}
+void AmdFlow::setSharedDevice(ID3D12Device* device) {
+    if (sharedDevice_ == device) return;
+    if (!impl_ || !impl_->inFlight()) {
+        impl_.reset();
+    }
+    sharedDevice_ = device;
+}
 void AmdFlow::reset() {
     if (impl_ && impl_->inFlight())
         throw std::runtime_error("Cannot reset in-flight AMD optical flow session");
@@ -311,17 +347,13 @@ std::vector<float> AmdFlow::estimate(const std::vector<unsigned char>& current,
     if (!impl_ || impl_->width != w || impl_->height != h || impl_->quality != q) {
         reset();
         auto candidate = std::make_unique<Impl>();
-        candidate->initialize(w, h, q);
+        candidate->initialize(w, h, q, sharedDevice_);
         impl_ = std::move(candidate);
     }
     if (impl_->committedInput != previous) {
         impl_->dispatch(previous, true);
-        // FidelityFX reports scene change for frameIndex <= 5. Prime those
-        // slots with the same reference, without fetching any additional frames.
         for (int i = 0; i < 5; ++i) impl_->dispatch(previous, false);
     }
-    // Continuous input reuses the confirmed previous image already in the
-    // SDK; the host still declares exactly the current/previous pair.
     try {
         impl_->dispatch(current, false);
         auto result = impl_->read();

@@ -1,43 +1,36 @@
 # Motion vectors / 光流与外部运动
 
+适用于 **0.5.0**。相关参数集中在 **Motion & Anti-flicker** 分组中。
+
 ## 内部光流
 
-**Flow Method** 提供 None、AMDOF、NVOF。None 使用零运动并继续 NR 处理；AMDOF 提供 Performance（半分辨率）和 Quality（全分辨率）。
+**Flow Method** 提供 `None`、`AMD FidelityFX`、`NVIDIA Optical Flow`（默认）。`None` 使用零运动并继续 NR 处理；`AMD FidelityFX` 提供 `Performance`（半分辨率）与 `Quality`（全分辨率）。
 
-| NVOF 质量 | 用途 |
-| --- | --- |
-| Performance | 优先处理速度 |
-| Balanced | 平衡速度与质量 |
-| Quality（默认） | 更充分的运动估算 |
-| High Quality | 使用更细的运动网格 |
-| Highest Quality | 更细网格与更高质量估算 |
+| NVIDIA Flow Quality | 网格 / 档位 | 用途 |
+| --- | --- | --- |
+| Performance | 4×4 / FAST | 单向 + Cost 置信度，优先速度 |
+| **Balanced（默认）** | 4×4 / MEDIUM | 双向一致性 + 硬件 Cost 置信度（对齐 Magpie 0.6.14） |
+| Quality | 4×4 / SLOW | 双向一致性 + 硬件 Cost，更高精度 |
+| High Quality | 2×2 / MEDIUM | 更细 2×2 运动网格 |
+| Highest Quality | 2×2 / SLOW | 最细 2×2 网格与最高精度估算 |
 
-所有 NR Pass 共用同一份运动。启用抗闪烁时也可复用该运动；NR Flow Method=None 时，抗闪烁的 AF Flow 可独立选择 AMDOF 或 NVOF。详见 [Anti-flicker](ANTI_FLICKER.md)。
+在 DaVinci Resolve **CUDA** 模式下，`NVIDIA Optical Flow` 直接在 Resolve 的 CUDA 流上异步执行（`nvOFSetIOCudaStreams`），并在 GPU 上完成双向一致性与 Cost 稠密化（`DensifyNvofToMotion`）；连续顺序播放与 Deliver 导出时通过双缓冲 ping-pong 复用上一帧显存代理，无需重复拉取或编码参考帧。
+
+所有 NR Pass 共用同一份运动场；开启抗闪烁时自动复用。NR `Flow Method = None` 时，抗闪烁的 **AF Flow Provider** 可独立选择 AMD 或 NVIDIA 光流。详见 [Anti-flicker](ANTI_FLICKER.md)。
 
 ## Fusion 外部运动
 
-将运动图连接到 **MotionVectors**，开启 **External MV**。**Motion Input** 显示连接状态。内部方法和质量设置在外部模式下隐藏，关闭 External MV 后恢复。
+在 **Fusion** 页面将运动图连接到 **`MotionVectors`** 输入，开启 **`External MV (Fusion)`**（该组控件在 Edit / Color 页面自动隐藏）。内部光流方法与质量控件在外部模式下自动隐藏，关闭后恢复。
 
 输入格式：
-
 - float RGBA，尺寸、图像边界和像素宽高比与 Source 一致。
-- 当前帧到前一帧的运动，默认 R=X、G=Y，以源像素为单位，X 向右、Y 向下为正。
-- X/Y Channel 选择分量通道；Vector Units 支持源像素和归一化 UV；Positive Y Up 与 X/Y Scale 调整方向和倍率。
-
-Fusion Vector/AOV 或 EXR 命名通道可在上游映射为 RGBA。保持运动数据的有符号数值和原始范围，采用原始数据通路与无损格式。将前一帧到当前帧的光流转换为当前帧到前一帧时，需要空间反演。
-
-仅跳过 NR 光流估算时，使用 **External MV=Off / Flow Method=None**。要同时跳过抗闪烁光流估算，选择 Off 或 Static。
-
-连接或格式问题通过节点提示反馈。交互预览在可用时显示原图，导出通过 Resolve 报告处理错误。修正连接或关闭 External MV 后恢复处理。
+- 当前帧到前一帧的运动，默认 `R = X`、`G = Y`，以源像素为单位，X 向右、Y 向下为正。
+- `MV X/Y Channel` 选择分量通道；`MV Units` 支持 `Pixels` 与 `Normalized UV`；`Positive Y Up` 与 `MV Scale X/Y` 调整方向与倍率。
 
 ## English
 
-**Flow Method** offers None, AMDOF and NVOF. None supplies zero motion while NR continues. AMDOF provides Performance (half resolution) and Quality (full resolution); NVOF offers Performance, Balanced, Quality, High Quality and Highest Quality.
+Applies to **v0.5.0** under **Motion & Anti-flicker**. **Flow Method** offers `None`, `AMD FidelityFX`, and `NVIDIA Optical Flow` (default). NVIDIA Flow Quality defaults to **`Balanced` (`4×4 / MEDIUM`)** with bidirectional consistency and hardware cost confidence matching Magpie 0.6.14.
 
-All NR passes share the motion field. Anti-flicker can reuse it, or select an independent AMDOF/NVOF provider through AF Flow when NR Flow Method is None.
+In DaVinci Resolve **CUDA** mode, NVIDIA Optical Flow runs **100% asynchronously on GPU** (`nvOFSetIOCudaStreams` + GPU `DensifyNvofToMotion` + ping-pong VRAM proxy reuse across sequential playback and Deliver export) with zero CPU pixel copies.
 
-In Fusion, connect a float RGBA motion image to **MotionVectors** and enable **External MV**. Match the source dimensions, bounds and pixel aspect ratio. Use current-to-previous motion; defaults are R=X, G=Y, source-pixel units, positive X right and positive Y down. X/Y Channel, Vector Units, Positive Y Up and X/Y Scale adapt the input convention.
-
-Map named Vector/AOV or EXR channels into RGBA upstream and preserve signed raw values with lossless storage. Converting previous-to-current flow requires spatial inversion.
-
-**Motion Input** displays connection status. Use **External MV=Off / Flow Method=None** to skip NR estimation, and Off or Static to also skip anti-flicker estimation. Connection/format issues are reported by the node; interactive preview uses the original image when available, while export reports a processing error. Correcting the connection or disabling External MV resumes processing.
+In **Fusion**, connect a float RGBA current-to-previous motion image to **`MotionVectors`** and enable **`External MV (Fusion)`** (automatically hidden on Edit/Color pages). Configure channel mapping (`MV X/Y Channel`), units (`Pixels` / `Normalized UV`), vertical sign (`Positive Y Up`), and `MV Scale X/Y` as needed.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 #include "AntiFlicker.h"
 
 #include <algorithm>
@@ -330,7 +330,8 @@ void AntiFlicker::process(const TemporalFrameContext& context, const Feature18Se
                         current[0] * old[0] + current[1] * old[1] + current[2] * old[2];
                     if (oldSupport <= .001f || (observed > 0 && dot < 0)) {
                         result = current;
-                        support = observed;
+                        support = observed * (1.0f - static_cast<float>(std::exp(-dt / .06)) *
+                                                         confidence);
                     } else
                         for (int c = 0; c < 3; ++c)
                             result[c] = safe[c] + (current[c] - safe[c]) *

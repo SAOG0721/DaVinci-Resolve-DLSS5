@@ -1,12 +1,12 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 #include "FrameGuidanceCache.h"
 
-#include <Windows.h>
-#include <bcrypt.h>
-
+#include <algorithm>
 #include <cmath>
-#include <limits>
 #include <stdexcept>
+
+#include "FastHash.h"
+
 namespace resolve_dlss5 {
 FlowSettings activeFlowSettings(FlowSettings s) {
     if (s.external) {
@@ -51,20 +51,15 @@ FrameGuidanceCache::Output FrameGuidanceCache::get(
     key.codec.paperWhiteScale = color.paperWhiteScale;
     key.codec.referenceWhiteNits = color.referenceWhiteNits;
     key.codec.peakNits = color.peakNits;
-    auto hash = [&](std::span<const float> values, int offset) {
+    auto hashInto = [&](std::span<const float> values, int offset) {
         if (values.empty()) return;
-        const auto bytes = values.size_bytes();
-        if (bytes > std::numeric_limits<ULONG>::max() ||
-            BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
-                       reinterpret_cast<PUCHAR>(const_cast<float*>(values.data())),
-                       static_cast<ULONG>(bytes), key.digest.data() + offset, 32) < 0)
-            throw std::runtime_error("Cannot fingerprint guidance input");
+        const auto h = fastHashSpan(values);
+        std::copy(h.begin(), h.end(), key.digest.begin() + offset);
     };
-    hash(current, 0);
-    hash(reference, 32);
-    hash(external, 64);
+    hashInto(current, 0);
+    hashInto(reference, 32);
+    hashInto(external, 64);
     if (key_ && *key_ == key && output_) return output_;
-    // One dense field; the pointer stays immutable through every consumer.
     if (count * sizeof(float) * 2 > 256U * 1024U * 1024U)
         throw std::runtime_error("Guidance cache exceeds its bounded memory budget");
     try {

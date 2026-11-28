@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 // The FidelityFX backend dynamically resolves PIX calls; only the color macro
 // is needed to build its optional instrumentation without PIX headers/runtime.

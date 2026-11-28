@@ -1,12 +1,12 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [switch]$Validation,
     [string]$OutputDirectory='',
     [string]$RuntimeDll='C:\Program Files\Common Files\OFX\Plugins\ResolveDlss5.ofx.bundle\Contents\Win64\runtime\nvngx_dlssnr.dll'
 )
 $ErrorActionPreference='Stop'
-$projectRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-$versionMatch=[regex]::Match((Get-Content -LiteralPath (Join-Path $projectRoot 'src\CMakeLists.txt') -Raw),'project\(ResolveDlss5 VERSION (\d+\.\d+\.\d+) ')
+$projectRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$versionMatch=[regex]::Match((Get-Content -LiteralPath (Join-Path $projectRoot 'CMakeLists.txt') -Raw),'project\(ResolveDlss5 VERSION (\d+\.\d+\.\d+) ')
 if(!$versionMatch.Success){throw 'Project version was not found'}
 $version=$versionMatch.Groups[1].Value
 $candidateRoot=Join-Path $projectRoot ('dist\'+$version)
@@ -14,7 +14,7 @@ $manifest=Get-Content -LiteralPath (Join-Path $candidateRoot 'manifest.json') -R
 $bundleName='ResolveDlss5.ofx.bundle'
 $pluginRelative='Contents\Win64\ResolveDlss5.ofx'
 $plugin=Join-Path (Join-Path $candidateRoot $bundleName) $pluginRelative
-$buildPlugin=Join-Path $projectRoot 'build\Release\ResolveDlss5.ofx'
+$buildPlugin=Join-Path $projectRoot 'build\vs2022-x64\Release\ResolveDlss5.ofx'
 if($manifest.Version -ne $version -or $manifest.ReleaseReady -or $manifest.RuntimeIncluded){throw 'Unexpected development package manifest'}
 if($manifest.DeploymentAllowed -ne $true -and !($Validation -and $manifest.ValidationAllowed -eq $true)){
     throw ('Distribution is blocked: '+$manifest.BlockedReason)
@@ -52,15 +52,31 @@ if(!(Test-Path -LiteralPath $RuntimeDll -PathType Leaf)){throw 'Provide the auth
 # Always use a fresh staging directory: candidate/debug documents stay outside the ZIP.
 $stageBase=Join-Path $projectRoot ('build\minimal-distribution-'+[guid]::NewGuid().ToString('N'))
 $packageRoot=Join-Path $stageBase $version
-New-Item -ItemType Directory -Path $packageRoot | Out-Null
+New-Item -ItemType Directory -Path $packageRoot -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $candidateRoot $bundleName) -Destination $packageRoot -Recurse
 $runtimeDirectory=Join-Path $packageRoot ($bundleName+'\Contents\Win64\runtime')
 New-Item -ItemType Directory -Path $runtimeDirectory -Force | Out-Null
 Copy-Item -LiteralPath $RuntimeDll -Destination (Join-Path $runtimeDirectory 'nvngx_dlssnr.dll') -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'docs\THIRD_PARTY_NOTICES.md') -Destination (Join-Path $packageRoot ($bundleName+'\Contents\THIRD_PARTY_NOTICES.md')) -Force
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Install-Development.ps1') -Destination (Join-Path $packageRoot 'Install.ps1')
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Restore-Development.ps1') -Destination (Join-Path $packageRoot 'Restore.ps1')
-Copy-Item -LiteralPath (Join-Path $projectRoot 'docs\RELEASE_INSTALL.md') -Destination (Join-Path $packageRoot 'INSTALL.md')
+Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE') -Destination (Join-Path $packageRoot ($bundleName+'\Contents\LICENSE')) -Force
+$licensesDst=Join-Path $packageRoot ($bundleName+'\Contents\licenses')
+New-Item -ItemType Directory -Path $licensesDst -Force | Out-Null
+foreach($lic in @(Get-ChildItem -LiteralPath (Join-Path $projectRoot 'docs\licenses') -Filter '*.txt' -File)){
+    Copy-Item -LiteralPath $lic.FullName -Destination (Join-Path $licensesDst $lic.Name) -Force
+}
+
+$installerDir=Join-Path $packageRoot 'installer'
+New-Item -ItemType Directory -Path $installerDir -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Install.cmd') -Destination (Join-Path $packageRoot 'Install.cmd') -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Uninstall.cmd') -Destination (Join-Path $packageRoot 'Uninstall.cmd') -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Manage-Install.ps1') -Destination (Join-Path $installerDir 'Manage-Install.ps1') -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Restore-Development.ps1') -Destination (Join-Path $installerDir 'Restore.ps1') -Force
+
+# Write 安装说明.txt with UTF-8 BOM for Windows Notepad compatibility
+$installGuideText=Get-Content -LiteralPath (Join-Path $projectRoot 'docs\RELEASE_INSTALL.md') -Raw -Encoding UTF8
+$installGuidePath=Join-Path $packageRoot ([string]([char]0x5B89)+[char]0x88C5+[char]0x8BF4+[char]0x660E+'.txt')
+[IO.File]::WriteAllText($installGuidePath,$installGuideText,[Text.UTF8Encoding]::new($true))
+
 $summary=[ordered]@{
     PluginSHA256=$manifest.PluginSHA256;
     ContractReportSHA256=(Get-FileHash -LiteralPath $reportPath).Hash;
@@ -80,14 +96,17 @@ $metadata=[ordered]@{
     BlockedReason=$manifest.BlockedReason;ValidationSummary=$summary
 }
 $metadata | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $packageRoot ($bundleName+'\Contents\package.json')) -Encoding utf8
+$installGuideName=[IO.Path]::GetFileName($installGuidePath)
 $roots=@(Get-ChildItem -LiteralPath $packageRoot | Select-Object -ExpandProperty Name | Sort-Object)
-$expectedRoots=@('INSTALL.md','Install.ps1',$bundleName,'Restore.ps1') | Sort-Object
-if(($roots -join '|') -ne ($expectedRoots -join '|')){throw 'Unexpected top-level package content'}
+$expectedRoots=@('Install.cmd','Uninstall.cmd',$installGuideName,'installer',$bundleName) | Sort-Object
+if(($roots -join '|') -ne ($expectedRoots -join '|')){throw ('Unexpected top-level package content: '+($roots -join ', '))}
 $files=@(Get-ChildItem -LiteralPath $packageRoot -Recurse -File | Sort-Object FullName)
 $hashes=@($files | ForEach-Object {
-    $relativePath=[IO.Path]::GetRelativePath($packageRoot,$_.FullName).Replace('\','/')
+    $relativePath=$_.FullName.Substring($packageRoot.TrimEnd('\').Length+1).Replace('\','/')
     if($_.Extension -eq '.dll'){
         if($relativePath -ne ($bundleName+'/Contents/Win64/runtime/nvngx_dlssnr.dll')){throw ('Unexpected DLL: '+$relativePath)}
+    }elseif($_.Extension -eq '.cmd'){
+        if($relativePath -notin @('Install.cmd','Uninstall.cmd')){throw ('Unexpected CMD: '+$relativePath)}
     }elseif($_.Name -ne 'LICENSE' -and $_.Extension -notin @('.ofx','.md','.txt','.json','.ps1')){throw ('Unexpected delivery file: '+$_.Name)}
     [ordered]@{Path=$relativePath;
         SHA256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash;Bytes=$_.Length}
@@ -101,6 +120,7 @@ try {
     if(@($archive.Entries | Where-Object {$_.Name}).Count -ne $hashes.Count){throw 'Unexpected ZIP payload count'}
     foreach($item in $hashes){
         $entry=$archive.GetEntry($version+'/'+$item.Path)
+        if(!$entry){$entry=$archive.GetEntry(($version+'\'+$item.Path).Replace('/','\'))}
         if(!$entry -or $entry.Length -ne $item.Bytes){throw ('Missing ZIP entry: '+$item.Path)}
         $stream=$entry.Open();$algorithm=[Security.Cryptography.SHA256]::Create()
         try {$actual=[BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-','')}

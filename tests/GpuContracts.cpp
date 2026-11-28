@@ -1,11 +1,15 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 #include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
 
+#include <cuda.h>
+
 #include "ColorPipeline.h"
+#include "CudaD3D12Bridge.h"
 #include "Feature18Runtime.h"
+#include "OpticalFlow.h"
 #include "GpuResourcePool.h"
 using namespace resolve_dlss5;
 using Microsoft::WRL::ComPtr;
@@ -120,6 +124,145 @@ int main() try {
         for (float value : result)
             require(std::isfinite(value), "Padded readback returned nonfinite data");
     }
+
+    // --- v0.5.0 GPU Contracts: ModelPreset 0/1/2, Inference Scale, Pass-Suffix Cache, CUDA-D3D12 Bridge ---
+    {
+        Feature18Runtime rt;
+        std::vector<float> outA(input.size()), outB(input.size());
+        // 1. ModelPreset 0 (Auto), 1 (HT), 2 (CC Small FP8)
+        for (auto mp : {ModelPreset::Automatic, ModelPreset::Ht, ModelPreset::CcSmallFp8}) {
+            Feature18Settings ms;
+            ms.modelPreset = mp;
+            require(rt.process(input.data(), w * 16, outA.data(), w * 16, w, h, ms, true),
+                    rt.lastError().c_str());
+            for (float v : outA) require(std::isfinite(v), "ModelPreset output nonfinite");
+        }
+
+        // 2. Manual Inference Scale 50%, 75%, 100%
+        for (int scale : {50, 75, 100}) {
+            Feature18Settings sc;
+            sc.inferenceScalePercent = scale;
+            sc.detail.midtone = 1.2f;
+            sc.detail.chromaProtection = 0.25f;
+            sc.detail.lowFrequency = 0.9f;
+            sc.detail.highFrequency = 1.1f;
+            require(rt.process(input.data(), w * 16, outA.data(), w * 16, w, h, sc, true),
+                    rt.lastError().c_str());
+            for (size_t i = 0; i < input.size(); ++i) {
+                if (i % 4 == 3)
+                    require(outA[i] == input[i], "Scaled alpha changed");
+                else
+                    require(std::isfinite(outA[i]), "Scaled output nonfinite");
+            }
+        }
+
+        // 3. Pass-Suffix Cache hit on post-only detail change (0 NGX passes executed)
+        Feature18Settings cacheS;
+        cacheS.inferenceScalePercent = 100;
+        RuntimeTimings t1, t2;
+        require(rt.process(input.data(), w * 16, outA.data(), w * 16, w, h, cacheS, true, false,
+                           nullptr, &t1),
+                rt.lastError().c_str());
+        require(!t1.passCacheHit && t1.passesExecuted == 1, "First frame must run Pass 1");
+        cacheS.detail.strength = 0.5f;
+        cacheS.detail.chromaProtection = 0.5f;
+        require(rt.process(input.data(), w * 16, outB.data(), w * 16, w, h, cacheS, false, false,
+                           nullptr, &t2),
+                rt.lastError().c_str());
+        require(t2.passCacheHit && t2.passesExecuted == 0,
+                "Post-only edit must hit GPU pass-suffix cache with 0 NGX calls");
+
+        // 4. CUDA <-> D3D12 Zero-Copy Bridge end-to-end test
+        require(cuInit(0) == CUDA_SUCCESS, "cuInit failed");
+        CUdevice cuDev = 0;
+        require(cuDeviceGet(&cuDev, 0) == CUDA_SUCCESS, "cuDeviceGet failed");
+        CUcontext cuCtx = nullptr;
+        require(cuCtxCreate(&cuCtx, 0, cuDev) == CUDA_SUCCESS, "cuCtxCreate failed");
+        CUstream stream = nullptr;
+        require(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING) == CUDA_SUCCESS,
+                "cuStreamCreate failed");
+        const size_t bytes = input.size() * sizeof(float);
+        CUdeviceptr dSrc = 0, dDst = 0;
+        require(cuMemAlloc(&dSrc, bytes) == CUDA_SUCCESS && cuMemAlloc(&dDst, bytes) == CUDA_SUCCESS,
+                "cuMemAlloc failed");
+        require(cuMemcpyHtoDAsync(dSrc, input.data(), bytes, stream) == CUDA_SUCCESS,
+                "cuMemcpyHtoDAsync failed");
+
+        CudaD3D12Bridge bridge;
+        OpticalFlow gpuFlow;
+        Feature18Settings cudaS;
+        cudaS.inferenceScalePercent = 75;
+        cudaS.detail.midtone = 1.1f;
+        NeuralPostOptions postOpts;
+        postOpts.flipY = true;
+
+        // 4a. Zero-copy CUDA-D3D12 + GPU NVOF sequential frames (prevProxy reuse!)
+        GpuFrameCacheKey gpuKey{};
+        gpuKey.valid = true;
+        gpuKey.time = 10.0;
+        gpuKey.uniqueId = "f10";
+        gpuKey.width = w;
+        gpuKey.height = h;
+        gpuKey.flowMethod = 2;
+        gpuKey.flowQuality = 2;
+        gpuKey.hasRef = false;
+        CudaBridgeNvofRequest nvof0{};
+        nvof0.enabled = true;
+        nvof0.opticalFlow = &gpuFlow;
+        nvof0.quality = 2;
+        nvof0.hasPrevFrame = false;
+        nvof0.time = 10.0;
+        nvof0.frameStep = 1.0;
+        require(bridge.process(rt, stream, dSrc, w * 16, dDst, w * 16, w, h, cudaS, postOpts, true,
+                               nullptr, nullptr, nullptr, &nvof0, nullptr, &gpuKey),
+                bridge.lastError().c_str());
+        require(bridge.canReusePrevProxy(11.0, 1.0, w, h, cudaS, false),
+                "Bridge must advertise prevProxy reuse on sequential frame 11");
+
+        gpuKey.time = 11.0;
+        gpuKey.uniqueId = "f11";
+        gpuKey.hasRef = true;
+        CudaBridgeNvofRequest nvof1 = nvof0;
+        nvof1.hasPrevFrame = true;
+        nvof1.time = 11.0;
+        RuntimeTimings nvofT1;
+        require(bridge.process(rt, stream, dSrc, w * 16, dDst, w * 16, w, h, cudaS, postOpts, false,
+                               nullptr, nullptr, &nvofT1, &nvof1, nullptr, &gpuKey),
+                bridge.lastError().c_str());
+        require(!nvofT1.passCacheHit && nvofT1.passesExecuted == 1,
+                "Sequential GPU NVOF frame 11 must execute Pass 1");
+
+        // 4b. Same-frame post-only tweak must hit GPU Pass-Suffix Cache (0 NGX calls, skips NVOF!)
+        cudaS.detail.strength = 0.65f;
+        RuntimeTimings nvofT2;
+        require(rt.canHitGpuPassCache(gpuKey, cudaS, false),
+                "GPU Pass-Suffix Cache must match same-frame detail edit");
+        require(bridge.process(rt, stream, dSrc, w * 16, dDst, w * 16, w, h, cudaS, postOpts, false,
+                               nullptr, nullptr, &nvofT2, &nvof1, nullptr, &gpuKey),
+                bridge.lastError().c_str());
+        require(nvofT2.passCacheHit && nvofT2.passesExecuted == 0,
+                "Same-frame GPU tweak must hit GPU pass-suffix cache with 0 NGX passes");
+
+        std::vector<float> cudaOut(input.size());
+        require(cuMemcpyDtoHAsync(cudaOut.data(), dDst, bytes, stream) == CUDA_SUCCESS &&
+                    cuStreamSynchronize(stream) == CUDA_SUCCESS,
+                "CUDA readback failed");
+        for (size_t i = 0; i < input.size(); ++i) {
+            if (i % 4 == 3)
+                require(cudaOut[i] == input[i], "CUDA bridge altered alpha");
+            else
+                require(std::isfinite(cudaOut[i]), "CUDA bridge output nonfinite");
+        }
+        gpuFlow.reset();
+        bridge.reset();
+        cuMemFree(dDst);
+        cuMemFree(dSrc);
+        cuStreamDestroy(stream);
+        cuCtxDestroy(cuCtx);
+        std::cout << "CUDA-D3D12 bridge + Pass-Suffix Cache + Scale + ModelPreset contracts passed (DLL="
+                  << rt.snippetVersion() << ")\n";
+    }
+
     std::cout << "Real NGX 1/2/3-pass SDR/HDR + instance lifetime + padded readback + fence pool "
                  "contracts passed; "
                  "stride_error="
