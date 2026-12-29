@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "FastHash.h"
+#include "FrameGuidanceCache.h"
 
 namespace resolve_dlss5 {
 TimelineProcessor::TimelineProcessor(std::size_t budget) : budget_(budget) {}
@@ -20,20 +21,7 @@ TimelineProcessor::Signature TimelineProcessor::signature(double time, const Cpu
     value.width = frame.width;
     value.height = frame.height;
     value.settings = frame.settings;
-    value.flow = frame.flow;
-    if (value.flow.external) {
-        value.flow.method = FlowMethod::None;
-        value.flow.amdQuality = 1;
-        value.flow.nvidiaQuality = 3;
-    } else {
-        value.flow.xChannel = 0;
-        value.flow.yChannel = 1;
-        value.flow.units = FlowUnits::Pixels;
-        value.flow.yUp = false;
-        value.flow.scaleX = value.flow.scaleY = 1;
-        if (value.flow.method != FlowMethod::Amd) value.flow.amdQuality = 1;
-        if (value.flow.method != FlowMethod::Nvidia) value.flow.nvidiaQuality = 3;
-    }
+    value.flow = activeFlowSettings(frame.flow);
     // Final correction controls do not alter the neural proxy or its history.
     value.settings.detail = {};
     value.settings.hdrTransferStrength = 1;

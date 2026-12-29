@@ -21,6 +21,8 @@ struct ID3D12Fence;
 
 namespace resolve_dlss5 {
 
+class GpuResourcePool;
+
 // Appends a timestamped line to
 // %LOCALAPPDATA%\ResolveDlss5\ResolveDlss5.log and OutputDebugString.
 void writeDiagnosticLog(const std::string& message) noexcept;
@@ -63,10 +65,20 @@ struct GpuTemporalInput {
     bool enabled = false;
     bool isFlowPlus = false;
     bool needsMotion = false;
+    bool reuseLastDelta = false;
     std::function<void(ID3D12GraphicsCommandList* cmd, ID3D12Resource* currentDeltaBuf,
                        ID3D12Resource* guideBuf, ID3D12Resource* fullMotionBuf,
                        ID3D12Resource* deltaOutBuf, ID3D12Fence* fence, std::uint64_t fenceValue)>
         recordCallback;
+};
+
+struct GpuLaminarInput {
+    bool enabled = false;
+    bool useCpmLk = false;
+    int quality = 2;
+    ID3D12Resource* sharedRefInput = nullptr;
+    bool hasPrevFrame = false;
+    bool reusePrev = false;
 };
 
 // D3D12 Feature 18 backend with unified GPU compute post-processing,
@@ -120,12 +132,14 @@ class Feature18Runtime final {
                            const GpuSparseNvofInput* sparseNvof = nullptr,
                            const GpuTemporalInput* gpuTemporal = nullptr,
                            const GpuFrameCacheKey* cacheKey = nullptr,
-                           bool proxyAlreadyPrepared = false);
+                           bool proxyAlreadyPrepared = false,
+                           const GpuLaminarInput* laminarInput = nullptr);
 
     [[nodiscard]] const std::string& lastError() const noexcept;
     void reset();
     bool ensureDevice();
     [[nodiscard]] ID3D12Device* deviceForPostprocessing() const noexcept;
+    [[nodiscard]] std::shared_ptr<GpuResourcePool> resourcePool() const noexcept;
     [[nodiscard]] ID3D12CommandQueue* commandQueue() const noexcept;
     [[nodiscard]] LUID adapterLuid() const noexcept;
     [[nodiscard]] std::string snippetVersion() const;

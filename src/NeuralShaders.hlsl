@@ -1,7 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Unified D3D12 compute shaders for Resolve DLSS5 v0.5.0
-// Synced with Magpie Experimental v0.6.14 (DLSSNRColorShader, DLSSNRDetailShader,
-// Lanczos2 downsample, Catmull-Rom upsample, guidance downsample).
+// Unified D3D12 compute shaders for Resolve DLSS5 v0.6.0
+// Synced with Magpie Experimental v0.7.2 (HDR Scheme B Log-sRGB proxy,
+// white-normalized linear Oklab residual, 12-iter MapLab, 15-pow fix,
+// 10x10 LDS PrepareResidual tiling, 100% direct composite fast path,
+// Catmull-Rom HDR anti-ringing, and CopyMotionTexToBuffer for Laminar).
+
+#pragma warning(disable: 3577)
+
+static const uint NEURAL_FLAG_ADD_DELTA_MODE     = 1u << 0;
+static const uint NEURAL_FLAG_IS_FLOW_PLUS       = 1u << 1;
+static const uint NEURAL_FLAG_DIRECT_COMPOSITE   = 1u << 2;
+static const uint NEURAL_FLAG_HDR_PROXY_RESIDUAL = 1u << 3;
+static const uint NEURAL_FLAG_NVOF_BIDIR         = 1u << 4;
+static const uint NEURAL_FLAG_NVOF_HAS_COST      = 1u << 5;
+static const uint NEURAL_FLAG_NVOF_WRITE_FULL    = 1u << 6;
+static const uint NEURAL_FLAG_NVOF_FULL_ONLY     = 1u << 7;
 
 cbuffer NeuralParams : register(b0) {
     uint2 SourceExtent;
@@ -33,17 +46,22 @@ cbuffer NeuralParams : register(b0) {
     float LowFrequencyGain;
 
     float DetailGain;
-    uint DebugView;           // 0=Off, 1..7 = Magpie 0.6.14 DiagnosticView
+    uint DebugView;           // 0=Off, 1..7 = Magpie DiagnosticView
     uint OutputView;          // 0=Processed, 1=Difference x10, 2=Split View, 3=Original
     float OutputMix;
 
     float SplitPosition;      // 0..1
     uint HasConfidence;       // 1 = InputConfidence buffer valid in DownsampleGuidance
     uint HasMotion;           // 1 = InputMotion buffer valid in DownsampleGuidance
-    uint Padding0;
+    uint Flags;               // Explicit NEURAL_FLAG_* bitmask
+
+    float HdrPeakScale;       // clamp((PeakNits / max(RefWhite, 1)) * PaperWhiteScale, 1, 125)
+    float HdrLogPeakDenom;    // log(1 + HdrPeakScale / HdrShoulder)
+    float HdrInvLogPeakDenom; // 1 / HdrLogPeakDenom
+    float HdrHiEnd;           // max(1.05, cbrt(HdrPeakScale))
 };
 
-// --- Color space helpers (matching ColorPipeline.cpp & Magpie 0.6.14) ---
+// --- Color space helpers (matching ColorPipeline.cpp & Magpie 0.7.2) ---
 
 float Finite(float x) {
     return isfinite(x) ? x : 0.0;
@@ -65,6 +83,16 @@ float EncodeSDR(float v) {
     float a = abs(v);
     float r = a <= 0.0031308 ? a * 12.92 : 1.055 * pow(a, 1.0 / 2.4) - 0.055;
     return v < 0.0 ? -r : r;
+}
+
+float EncodeSrgbScalar(float v) {
+    v = saturate(v);
+    return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(max(v, 0.0), 1.0 / 2.4) - 0.055;
+}
+
+float DecodeSrgbScalar(float v) {
+    v = saturate(v);
+    return v <= 0.04045 ? v / 12.92 : pow(max((v + 0.055) / 1.055, 0.0), 2.4);
 }
 
 float3 DecodeRGB(float3 c) { return float3(DecodeSDR(c.r), DecodeSDR(c.g), DecodeSDR(c.b)); }
@@ -132,9 +160,6 @@ float Luminance2020(float3 x) { return dot(x, float3(0.2627, 0.6780, 0.0593)); }
 float HlgGamma() { return 1.2 + 0.42 * log10(PeakNits / 1000.0); }
 bool IsHdrEncoding() { return InputEncoding == 2 || InputEncoding == 3 || InputEncoding == 5 || InputEncoding == 6; }
 
-float Asinh(float x) { return log(x + sqrt(x * x + 1.0)); }
-float Sinh(float x) { return 0.5 * (exp(x) - exp(-x)); }
-
 float3 HostLinear(float3 x) {
     x = float3(Finite(x.r), Finite(x.g), Finite(x.b));
     if (InputEncoding == 0 || InputEncoding == 1) {
@@ -179,41 +204,72 @@ float3 HostEncoded(float3 x) {
     return float3(Finite(x.r), Finite(x.g), Finite(x.b));
 }
 
+// --- Magpie 0.7.2 HDR Scheme B Log-sRGB Proxy ---
+
+float3 EncodeProxyNormalized(float3 normLinear) {
+    float peak = max(HdrPeakScale, 1.0);
+    static const float shoulder = 1.0;
+    float logDenom = HdrLogPeakDenom > 0.0 ? HdrLogPeakDenom : log(1.0 + peak / shoulder);
+    float invLogDenom = HdrInvLogPeakDenom > 0.0 ? HdrInvLogPeakDenom : (logDenom > 0.0 ? rcp(logDenom) : 0.0);
+    float3 safe = float3(Finite(normLinear.r), Finite(normLinear.g), Finite(normLinear.b));
+    float3 clamped = clamp(safe, 0.0, peak);
+    float3 mapped = saturate(log(1.0 + clamped / shoulder) * invLogDenom);
+    return float3(EncodeSrgbScalar(mapped.r), EncodeSrgbScalar(mapped.g), EncodeSrgbScalar(mapped.b));
+}
+
+float3 DecodeProxyNormalized(float3 proxy) {
+    float peak = max(HdrPeakScale, 1.0);
+    static const float shoulder = 1.0;
+    float logDenom = HdrLogPeakDenom > 0.0 ? HdrLogPeakDenom : log(1.0 + peak / shoulder);
+    float3 safe = float3(Finite(proxy.r), Finite(proxy.g), Finite(proxy.b));
+    float3 mapped = float3(DecodeSrgbScalar(safe.r), DecodeSrgbScalar(safe.g), DecodeSrgbScalar(safe.b));
+    float3 normLinear = shoulder * (exp(mapped * logDenom) - 1.0);
+    return clamp(normLinear, 0.0, peak);
+}
+
 float3 EncodeNeuralProxy(float3 host) {
+    float3 result = 0.0;
     if (InputEncoding == 0 || InputEncoding == 1) {
-        return saturate(float3(Finite(host.r), Finite(host.g), Finite(host.b)));
-    }
-    float3 x = HostLinear(host);
-    if (IsHdrEncoding()) {
-        float range = Asinh(PeakNits / ReferenceWhiteNits * PaperWhiteScale);
-        x = float3(
-            0.94 * Asinh(max(x.r, 0.0) * PaperWhiteScale) / range,
-            0.94 * Asinh(max(x.g, 0.0) * PaperWhiteScale) / range,
-            0.94 * Asinh(max(x.b, 0.0) * PaperWhiteScale) / range);
+        result = saturate(float3(Finite(host.r), Finite(host.g), Finite(host.b)));
     } else {
-        x = EncodeRGB(x);
+        float3 x = HostLinear(host);
+        if (IsHdrEncoding()) {
+            result = EncodeProxyNormalized(x * PaperWhiteScale);
+        } else {
+            x = EncodeRGB(x);
+            result = saturate(float3(Finite(x.r), Finite(x.g), Finite(x.b)));
+        }
     }
-    return saturate(float3(Finite(x.r), Finite(x.g), Finite(x.b)));
+    return result;
 }
 
 float3 DecodeNeuralProxy(float3 x) {
     x = saturate(float3(Finite(x.r), Finite(x.g), Finite(x.b)));
-    if (InputEncoding == 0 || InputEncoding == 1) {
-        return x;
+    float3 result = x;
+    if (InputEncoding != 0 && InputEncoding != 1) {
+        if (IsHdrEncoding()) {
+            x = DecodeProxyNormalized(x) / max(PaperWhiteScale, 1e-6);
+        } else {
+            x = DecodeRGB(x);
+        }
+        result = HostEncoded(x);
     }
-    if (IsHdrEncoding()) {
-        float range = Asinh(PeakNits / ReferenceWhiteNits * PaperWhiteScale);
-        x = float3(
-            Sinh(x.r / 0.94 * range) / PaperWhiteScale,
-            Sinh(x.g / 0.94 * range) / PaperWhiteScale,
-            Sinh(x.b / 0.94 * range) / PaperWhiteScale);
-    } else {
-        x = DecodeRGB(x);
-    }
-    return HostEncoded(x);
+    return result;
 }
 
-// --- Oklab & SDR gamut mapping (verbatim Magpie 0.6.14) ---
+float3 EncodeTemporalGuide(float3 host) {
+    float3 result = 0.0;
+    if (!IsHdrEncoding()) {
+        result = EncodeNeuralProxy(host);
+    } else {
+        float3 w = HostLinear(host);
+        float3 g = w / (1.0 + abs(w));
+        result = saturate(float3(Finite(g.r), Finite(g.g), Finite(g.b)));
+    }
+    return result;
+}
+
+// --- Oklab & SDR gamut mapping (Magpie 0.7.2, 12-iteration bisection) ---
 
 float3 LinearToLab(float3 c) {
     float3 lms = float3(
@@ -249,7 +305,7 @@ float3 MapLab(float3 lab, out float scale) {
     scale = 1.0;
     if (!InSDRGamut(rgb)) {
         float lo = 0.0, hi = 1.0;
-        [loop] for (int k = 0; k < 24; ++k) {
+        [loop] for (int k = 0; k < 12; ++k) {
             float mid = (lo + hi) * 0.5;
             float3 trial = LabToLinear(float3(lab.x, lab.yz * mid));
             if (InSDRGamut(trial)) lo = mid; else hi = mid;
@@ -262,9 +318,74 @@ float3 MapLab(float3 lab, out float scale) {
 
 float3 FinalizeSDRColor(float3 color, out float scale) {
     scale = 1.0;
-    if (!all(isfinite(color))) { scale = 0.0; return 0.0; }
-    if (all(color >= 0.0) && all(color <= 1.0)) return color;
-    return MapLab(RGBToLab(color), scale);
+    float3 result = 0.0;
+    if (!all(isfinite(color))) {
+        scale = 0.0;
+    } else if (all(color >= 0.0) && all(color <= 1.0)) {
+        result = color;
+    } else {
+        result = MapLab(RGBToLab(color), scale);
+    }
+    return result;
+}
+
+// --- Shared Host Backfill & Output View Helpers ---
+
+float3 ApplyViewColor(uint x, float3 orig, float3 proc) {
+    float3 blended = lerp(orig, proc, OutputMix);
+    float3 result = blended;
+    if (OutputView == 1) {
+        result = abs(blended - orig) * 10.0;
+    } else if (OutputView == 2) {
+        uint splitX = (uint)clamp(floor(SplitPosition * float(SourceExtent.x) + 0.5), 0.0, float(SourceExtent.x));
+        result = x < splitX ? orig : blended;
+    } else if (OutputView == 3) {
+        result = orig;
+    }
+    return result;
+}
+
+float3 ApplyHdrDeltaToHost(float4 hostSrc, float3 deltaWorking) {
+    deltaWorking = float3(Finite(deltaWorking.r), Finite(deltaWorking.g), Finite(deltaWorking.b));
+    float3 proc = float3(Finite(hostSrc.r), Finite(hostSrc.g), Finite(hostSrc.b));
+    float gain = Premultiplied != 0 ? ((isfinite(hostSrc.a) && hostSrc.a > 1e-6) ? hostSrc.a : 0.0) : 1.0;
+    if (ResidualMultiplier != 0.0 && any(deltaWorking != 0.0) && gain != 0.0) {
+        float3 correction;
+        if (InputEncoding == 2) {
+            correction = deltaWorking * gain;
+        } else if (InputEncoding == 6) {
+            correction = To2020(deltaWorking) * gain;
+        } else {
+            float3 unpremult = Premultiplied != 0 ? (hostSrc.rgb / hostSrc.a) : hostSrc.rgb;
+            float3 working = HostLinear(unpremult);
+            float3 updatedHost = HostEncoded(working + deltaWorking);
+            float3 safeUnpremult = float3(Finite(unpremult.r), Finite(unpremult.g), Finite(unpremult.b));
+            correction = (updatedHost - safeUnpremult) * gain;
+        }
+        proc.r = isfinite(hostSrc.r) ? (correction.r == 0.0 ? hostSrc.r : hostSrc.r + correction.r) : 0.0;
+        proc.g = isfinite(hostSrc.g) ? (correction.g == 0.0 ? hostSrc.g : hostSrc.g + correction.g) : 0.0;
+        proc.b = isfinite(hostSrc.b) ? (correction.b == 0.0 ? hostSrc.b : hostSrc.b + correction.b) : 0.0;
+    }
+    return proc;
+}
+
+float3 ApplySdrControlledToHost(float4 hostSrc, float3 baseline, float3 unboundedControlled) {
+    float gamutScale = 1.0;
+    float3 controlled = FinalizeSDRColor(unboundedControlled, gamutScale);
+    float3 delta = 0.0;
+    if (ResidualMultiplier != 0.0 && any(controlled != baseline)) {
+        float3 a = DecodeNeuralProxy(baseline);
+        float3 b = DecodeNeuralProxy(controlled);
+        delta = b - a;
+        delta = float3(Finite(delta.r), Finite(delta.g), Finite(delta.b));
+    }
+    float gain = Premultiplied != 0 ? ((isfinite(hostSrc.a) && hostSrc.a > 1e-6) ? hostSrc.a : 0.0) : 1.0;
+    float3 correction = delta * gain;
+    float3 proc;
+    proc.r = isfinite(hostSrc.r) ? (correction.r == 0.0 ? hostSrc.r : hostSrc.r + correction.r) : 0.0;
+    proc.g = isfinite(hostSrc.g) ? (correction.g == 0.0 ? hostSrc.g : hostSrc.g + correction.g) : 0.0;
+    proc.b = isfinite(hostSrc.b) ? (correction.b == 0.0 ? hostSrc.b : hostSrc.b + correction.b) : 0.0;
+    return proc;
 }
 
 // ============================================================================
@@ -289,9 +410,10 @@ void EncodeHostToProxy(uint3 tid : SV_DispatchThreadID) {
     float3 q = floor(proxy * 255.0 + 0.5) / 255.0;
     EncProxyFull[tid.xy] = float4(q, 1.0);
     if (WriteGuide != 0) {
-        uint r = (uint)clamp(floor(proxy.r * 255.0 + 0.5), 0.0, 255.0);
-        uint g = (uint)clamp(floor(proxy.g * 255.0 + 0.5), 0.0, 255.0);
-        uint b = (uint)clamp(floor(proxy.b * 255.0 + 0.5), 0.0, 255.0);
+        float3 guideVal = IsHdrEncoding() ? EncodeTemporalGuide(rgb) : proxy;
+        uint r = (uint)clamp(floor(guideVal.r * 255.0 + 0.5), 0.0, 255.0);
+        uint g = (uint)clamp(floor(guideVal.g * 255.0 + 0.5), 0.0, 255.0);
+        uint b = (uint)clamp(floor(guideVal.b * 255.0 + 0.5), 0.0, 255.0);
         bool valid = all(isfinite(src.rgb)) && isfinite(a) && (Premultiplied == 0 || a > 1e-6);
         uint alpha = valid ? 255u : 0u;
         EncGuideOut[hostIdx] = r | (g << 8) | (b << 16) | (alpha << 24);
@@ -305,9 +427,12 @@ Texture2D<float4> DsInputColor : register(t0);
 RWTexture2D<float4> DsOutputColor : register(u0);
 
 float Sinc(float x) {
-    if (abs(x) < 1e-5) return 1.0;
-    x *= 3.14159265358979323846;
-    return sin(x) / x;
+    float result = 1.0;
+    if (abs(x) >= 1e-5) {
+        float px = x * 3.14159265358979323846;
+        result = sin(px) / px;
+    }
+    return result;
 }
 
 float Lanczos2(float x) {
@@ -403,108 +528,272 @@ void DownsampleGuidance(uint3 tid : SV_DispatchThreadID) {
 }
 
 // ============================================================================
-// Entry 5: PrepareResidual (Magpie 0.6.14 DLSSNRDetailShader.h verbatim order)
+// Entry 5: PrepareResidual (Magpie 0.7.2 HDR Scheme B + 10x10 LDS + 100% Direct)
 // ============================================================================
 Texture2D<float4> ReducedColor : register(t0);
 Texture2D<float4> ReducedDenoised : register(t1);
+StructuredBuffer<float4> PrepHostInput : register(t2);
 RWTexture2D<float4> ControlledResidual : register(u0);
+RWStructuredBuffer<float4> PrepHostOutput : register(u1);
 
-float3 ResidualZones(float lightness) {
+groupshared float3 DetailTileColor[100];
+groupshared float3 DetailTileDenoised[100];
+
+float3 DetailToLab(float3 c, bool isHdr) {
+    return LinearToLab(isHdr ? c : DecodeRGB(c));
+}
+
+float3 DetailFromLab(float3 lab, bool isHdr) {
+    float3 lin = LabToLinear(lab);
+    return isHdr ? lin : EncodeRGB(lin);
+}
+
+float3 DetailGuide(float3 c, bool isHdr) {
+    return isHdr ? (c / (1.0 + abs(c))) : c;
+}
+
+float3 ResidualZones(float lightness, bool isHdr) {
     float shadow = 1.0 - smoothstep(0.08, 0.35, lightness);
-    float highlight = smoothstep(0.72, 0.98, lightness);
-    return float3(shadow, 1.0 - shadow - highlight, highlight);
+    float hiStart = isHdr ? 0.85 : 0.72;
+    float hiEnd = isHdr ? (HdrHiEnd > 0.0 ? HdrHiEnd : max(1.05, pow(max(HdrPeakScale, 1.0), 1.0 / 3.0))) : 0.98;
+    float highlight = smoothstep(hiStart, hiEnd, lightness);
+    return float3(shadow, max(1.0 - shadow - highlight, 0.0), highlight);
 }
 
-float3 ApplyOklabControls(float3 original, float3 denoised, out float4 metrics) {
+float3 ApplyOklabControls(float3 original, float3 denoised, bool isHdr, out float4 metrics) {
     metrics = float4(0.0, 1.0, 1.0, 1.0);
-    float3 residual = (denoised - original) * ResidualMultiplier;
-    if (ResidualMultiplier == 0.0 || all(residual == 0.0)) return original;
-    float3 o = RGBToLab(original);
-    float3 d = RGBToLab(original + residual) - o;
-    d.x = (min(d.x, 0.0) * ShadowStructureMultiplier + max(d.x, 0.0) * ReflectionGlowMultiplier) * ResidualLightness;
-    float3 zones = ResidualZones(o.x);
-    d.x *= 1.0 + (MidtoneStrength - 1.0) * zones.y;
-    d.yz *= ResidualSaturation;
-    if (HueProtection > 0.0) {
-        float c = length(o.yz);
-        float weight = HueProtection * smoothstep(0.0, 0.02, c);
-        float2 n = o.yz / max(c, 1e-12);
-        float2 target = o.yz + d.yz;
-        float2 protectedColor = n * max(dot(target, n), 0.0);
-        d.yz = lerp(target, protectedColor, weight) - o.yz;
+    float3 residual = denoised - original;
+    float3 result = original;
+    if (any(residual != 0.0)) {
+        float3 o = DetailToLab(original, isHdr);
+        float3 d = DetailToLab(original + residual, isHdr) - o;
+        float lScale = isHdr ? max(o.x, 1.0) : 1.0;
+        d.x = (min(d.x, 0.0) * ShadowStructureMultiplier + max(d.x, 0.0) * ReflectionGlowMultiplier) * ResidualLightness;
+        float3 zones = ResidualZones(o.x, isHdr);
+        d.x *= 1.0 + (MidtoneStrength - 1.0) * zones.y;
+        d.yz *= ResidualSaturation;
+        if (HueProtection > 0.0) {
+            float c = length(o.yz);
+            float weight = HueProtection * smoothstep(0.0, 0.02 * lScale, c);
+            float2 n = o.yz / max(c, 1e-12);
+            float2 target = o.yz + d.yz;
+            float2 protectedColor = n * max(dot(target, n), 0.0);
+            d.yz = lerp(target, protectedColor, weight) - o.yz;
+        }
+        d.yz *= 1.0 - saturate(ChromaProtection);
+        float dark = DarkProtection * zones.x;
+        float bright = HighlightProtection * zones.z;
+        [branch] if (HighlightProtection > 0.0 && zones.z > 0.0) {
+            float peakRgb = isHdr ? max(HdrPeakScale, 1.0) : 1.0;
+            float3 outward = max(DetailFromLab(o + d, isHdr) - original, 0.0);
+            float3 denom = max(peakRgb - original, 1e-4);
+            float headroom = max(outward.r / denom.r, max(outward.g / denom.g, outward.b / denom.b));
+            bright *= lerp(0.5, 1.0, smoothstep(0.0, 0.02 * lScale, d.x));
+            bright = max(bright, HighlightProtection * zones.z * smoothstep(0.5, 2.0, headroom));
+        }
+        metrics.y = (1.0 - dark) * (1.0 - bright);
+        d *= metrics.y;
+        float knee = 0.04 * lScale;
+        float magnitude = length(d);
+        float excess = max(magnitude - knee, 0.0);
+        float compressed = knee + excess / (1.0 + excess / (0.12 * lScale));
+        metrics.z = magnitude <= knee ? 1.0 : lerp(1.0, compressed / max(magnitude, 1e-12), LocalCompression);
+        d *= metrics.z;
+        metrics.x = d.x;
+        result = DetailFromLab(o + d, isHdr);
     }
-    d.yz *= 1.0 - saturate(ChromaProtection);
-    float dark = DarkProtection * zones.x;
-    float bright = HighlightProtection * zones.z;
-    float3 outward = max(EncodeRGB(LabToLinear(o + d)) - original, 0.0);
-    float headroom = max(outward.r / (1.0 - original.r + 1e-4),
-        max(outward.g / (1.0 - original.g + 1e-4), outward.b / (1.0 - original.b + 1e-4)));
-    bright *= lerp(0.5, 1.0, smoothstep(0.0, 0.02, d.x));
-    bright = max(bright, HighlightProtection * zones.z * smoothstep(0.5, 2.0, headroom));
-    metrics.y = (1.0 - dark) * (1.0 - bright);
-    d *= metrics.y;
-    float magnitude = length(d);
-    float excess = max(magnitude - 0.04, 0.0);
-    float compressed = 0.04 + excess / (1.0 + excess / 0.12);
-    metrics.z = lerp(1.0, compressed / max(magnitude, 1e-12), LocalCompression);
-    if (magnitude <= 0.04) metrics.z = 1.0;
-    d *= metrics.z;
-    metrics.x = d.x;
-    return EncodeRGB(LabToLinear(o + d));
+    return result;
 }
 
-float3 ControlledColor(int2 p, out float4 metrics) {
-    float3 o = ReducedColor.Load(int3(p, 0)).rgb;
-    float3 n = ReducedDenoised.Load(int3(p, 0)).rgb;
+float3 ControlledColor(uint2 local, float3 o, float3 n, bool isHdr, out float4 metrics) {
     metrics = float4(0.0, 1.0, 1.0, 1.0);
-    if (!all(isfinite(o))) return 0.0;
-    if (!all(isfinite(n))) return o;
-    float3 residual = n - o;
-    if (ResidualMultiplier == 0.0 || all(residual == 0.0)) return o;
-    if (LowFrequencyGain != 1.0 || DetailGain != 1.0) {
-        float3 low = 0.0;
-        float mass = 0.0;
-        [unroll] for (int y = -1; y <= 1; ++y) {
-            [unroll] for (int x = -1; x <= 1; ++x) {
-                int2 q = clamp(p + int2(x, y), 0, int2(TargetExtent) - 1);
-                float3 guide = ReducedColor.Load(int3(q, 0)).rgb;
-                float3 result = ReducedDenoised.Load(int3(q, 0)).rgb;
-                if (!all(isfinite(guide)) || !all(isfinite(result))) continue;
-                float3 diff = guide - o;
-                float spatial = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
-                float weight = spatial * exp(-dot(diff, diff) / 0.005);
-                low += (result - guide) * weight;
-                mass += weight;
+    float3 result = 0.0;
+    if (!all(isfinite(o))) {
+        result = 0.0;
+    } else if (!all(isfinite(n))) {
+        result = o;
+    } else {
+        float3 residual = n - o;
+        if (ResidualMultiplier == 0.0 || all(residual == 0.0)) {
+            result = o;
+        } else {
+            if (LowFrequencyGain != 1.0 || DetailGain != 1.0) {
+                float3 low = 0.0;
+                float mass = 0.0;
+                float3 guidedO = DetailGuide(o, isHdr);
+                [unroll] for (int y = -1; y <= 1; ++y) {
+                    [unroll] for (int x = -1; x <= 1; ++x) {
+                        uint tileIdx = uint(int(local.y) + 1 + y) * 10u + uint(int(local.x) + 1 + x);
+                        float3 guide = DetailTileColor[tileIdx];
+                        float3 tileRes = DetailTileDenoised[tileIdx];
+                        if (!all(isfinite(guide)) || !all(isfinite(tileRes))) continue;
+                        float3 diff = DetailGuide(guide, isHdr) - guidedO;
+                        float spatial = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
+                        float weight = spatial * exp(-dot(diff, diff) / 0.005);
+                        low += (tileRes - guide) * weight;
+                        mass += weight;
+                    }
+                }
+                low /= max(mass, 1e-12);
+                residual = LowFrequencyGain * low + DetailGain * (residual - low);
+                n = o + residual;
+            }
+            bool zeroAfterScale = false;
+            if (ResidualMultiplier != 1.0) {
+                residual *= ResidualMultiplier;
+                if (all(residual == 0.0)) {
+                    zeroAfterScale = true;
+                } else {
+                    n = o + residual;
+                }
+            }
+            if (zeroAfterScale) {
+                result = o;
+            } else if (ResidualSaturation == 1.0 && ResidualLightness == 1.0 &&
+                       ShadowStructureMultiplier == 1.0 && ReflectionGlowMultiplier == 1.0 &&
+                       MidtoneStrength == 1.0 && HueProtection == 0.0 && DarkProtection == 0.0 &&
+                       HighlightProtection == 0.0 && ChromaProtection == 0.0 &&
+                       LocalCompression == 0.0 && DebugView == 0) {
+                // Neutral Oklab fast path ("15-pow trap" fix)
+                result = n;
+            } else {
+                result = ApplyOklabControls(o, n, isHdr, metrics);
             }
         }
-        low /= max(mass, 1e-12);
-        residual = LowFrequencyGain * low + DetailGain * (residual - low);
-        n = o + residual;
     }
-    if (ResidualMultiplier == 1.0 && ResidualSaturation == 1.0 && ResidualLightness == 1.0 &&
-        ShadowStructureMultiplier == 1.0 && ReflectionGlowMultiplier == 1.0 && MidtoneStrength == 1.0 &&
-        HueProtection == 0.0 && DarkProtection == 0.0 && HighlightProtection == 0.0 &&
-        ChromaProtection == 0.0 && LocalCompression == 0.0 && DebugView == 0) {
-        return n;
+    return result;
+}
+
+void LoadDetailTileSample(uint idx, int2 tileOrigin, bool isHdr) {
+    uint ty = idx / 10u;
+    uint tx = idx % 10u;
+    int2 q = clamp(tileOrigin + int2(tx, ty), int2(0, 0), int2(TargetExtent) - 1);
+    float3 o = ReducedColor.Load(int3(q, 0)).rgb;
+    float3 n = ReducedDenoised.Load(int3(q, 0)).rgb;
+    if (isHdr) {
+        o = DecodeProxyNormalized(o);
+        n = DecodeProxyNormalized(n);
     }
-    return ApplyOklabControls(o, n, metrics);
+    DetailTileColor[idx] = o;
+    DetailTileDenoised[idx] = n;
 }
 
 [numthreads(8, 8, 1)]
-void PrepareResidual(uint3 tid : SV_DispatchThreadID) {
+void PrepareResidual(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID,
+                     uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    bool isHdr = IsHdrEncoding();
+    bool useTile = (LowFrequencyGain != 1.0 || DetailGain != 1.0) && ResidualMultiplier != 0.0;
+    if (useTile) {
+        int2 tileOrigin = int2(group.xy * 8u) - 1;
+        LoadDetailTileSample(lane, tileOrigin, isHdr);
+        if (lane < 36u) LoadDetailTileSample(lane + 64u, tileOrigin, isHdr);
+        GroupMemoryBarrierWithGroupSync();
+    }
     if (any(tid.xy >= TargetExtent)) return;
     int2 p = int2(tid.xy);
-    float3 o = ReducedColor.Load(int3(p, 0)).rgb;
-    if (!all(isfinite(o))) o = 0.0;
+    uint2 local = gtid.xy;
+
+    if (isHdr) {
+        float3 rawO = ReducedColor.Load(int3(p, 0)).rgb;
+        float3 rawN = ReducedDenoised.Load(int3(p, 0)).rgb;
+        bool zeroChange = (ResidualMultiplier <= 0.0) || all(rawN == rawO);
+        bool hdrProxyResidual = (Flags & NEURAL_FLAG_HDR_PROXY_RESIDUAL) != 0;
+        bool neutralControls =
+            LowFrequencyGain == 1.0 && DetailGain == 1.0 && ResidualMultiplier == 1.0 &&
+            ResidualSaturation == 1.0 && ResidualLightness == 1.0 &&
+            ShadowStructureMultiplier == 1.0 && ReflectionGlowMultiplier == 1.0 &&
+            MidtoneStrength == 1.0 && HueProtection == 0.0 && ChromaProtection == 0.0 &&
+            DarkProtection == 0.0 && HighlightProtection == 0.0 && LocalCompression == 0.0;
+
+        if (hdrProxyResidual && (DebugView == 0 || DebugView == 6) && (zeroChange || neutralControls)) {
+            float3 deltaProxy = 0.0;
+            if (!zeroChange) {
+                float3 safeRawO = saturate(float3(Finite(rawO.r), Finite(rawO.g), Finite(rawO.b)));
+                float3 safeRawN = float3(
+                    isfinite(rawN.r) ? saturate(rawN.r) : safeRawO.r,
+                    isfinite(rawN.g) ? saturate(rawN.g) : safeRawO.g,
+                    isfinite(rawN.b) ? saturate(rawN.b) : safeRawO.b);
+                deltaProxy = safeRawN - safeRawO;
+            }
+            ControlledResidual[p] = float4(deltaProxy, 0.0);
+            return;
+        }
+
+        uint centerIdx = (local.y + 1u) * 10u + (local.x + 1u);
+        float3 origNorm = useTile ? DetailTileColor[centerIdx] : DecodeProxyNormalized(rawO);
+        float3 denoisedNorm = useTile ? DetailTileDenoised[centerIdx] : DecodeProxyNormalized(rawN);
+        float4 metrics = float4(0.0, 1.0, 1.0, 1.0);
+        float3 controlledNorm = zeroChange ? origNorm : ControlledColor(local, origNorm, denoisedNorm, true, metrics);
+        float3 residualNorm = zeroChange ? 0.0 : (controlledNorm - origNorm);
+
+        if ((Flags & NEURAL_FLAG_DIRECT_COMPOSITE) != 0 && DebugView == 0) {
+            uint hostY = FlipY != 0 ? (SourceExtent.y - 1u - tid.y) : tid.y;
+            uint hostIdx = hostY * SourceExtent.x + tid.x;
+            float4 hostSrc = PrepHostInput[hostIdx];
+            float3 deltaWorking = zeroChange
+                                      ? 0.0
+                                      : ((residualNorm / max(PaperWhiteScale, 1e-6)) * saturate(HdrTransferStrength));
+            float3 proc = ApplyHdrDeltaToHost(hostSrc, deltaWorking);
+            float3 origSafe = float3(Finite(hostSrc.r), Finite(hostSrc.g), Finite(hostSrc.b));
+            float3 finalRgb = (OutputView == 0 && OutputMix == 1.0) ? proc : ApplyViewColor(tid.x, origSafe, proc);
+            PrepHostOutput[hostIdx] = float4(finalRgb, hostSrc.a);
+            return;
+        }
+
+        if (hdrProxyResidual && (DebugView == 0 || DebugView == 6)) {
+            float3 safeRawO = saturate(float3(Finite(rawO.r), Finite(rawO.g), Finite(rawO.b)));
+            float3 deltaProxy = zeroChange ? 0.0 : (EncodeProxyNormalized(controlledNorm) - safeRawO);
+            ControlledResidual[p] = float4(deltaProxy, 0.0);
+            return;
+        }
+
+        if (DebugView != 0 && DebugView != 6) {
+            float3 raw = denoisedNorm - origNorm;
+            float diagScale = max(1.0, max(origNorm.r, max(origNorm.g, origNorm.b)));
+            float3 diagColor = origNorm;
+            if (DebugView == 1) diagColor = saturate(0.5 + (raw / diagScale) * 4.0);
+            else if (DebugView == 2) diagColor = saturate(0.5 + (residualNorm / diagScale) * 4.0);
+            else if (DebugView == 3) diagColor = saturate(0.5 + metrics.x * 4.0);
+            else if (DebugView == 4) diagColor = saturate(length((DetailToLab(origNorm + residualNorm, true) - DetailToLab(origNorm, true)).yz) * 4.0);
+            else if (DebugView == 5) diagColor = metrics.y;
+            else if (DebugView == 7) diagColor = metrics.z;
+            ControlledResidual[p] = float4(diagColor, 0.0);
+            return;
+        }
+
+        float3 deltaWorking = zeroChange
+                                  ? 0.0
+                                  : ((residualNorm / max(PaperWhiteScale, 1e-6)) * saturate(HdrTransferStrength));
+        ControlledResidual[p] = float4(clamp(all(isfinite(deltaWorking)) ? deltaWorking : 0.0, -65504.0, 65504.0), 0.0);
+        return;
+    }
+
+    // SDR path
+    uint centerIdx = (local.y + 1u) * 10u + (local.x + 1u);
+    float3 o = useTile ? DetailTileColor[centerIdx] : ReducedColor.Load(int3(p, 0)).rgb;
+    float3 n = useTile ? DetailTileDenoised[centerIdx] : ReducedDenoised.Load(int3(p, 0)).rgb;
     float4 metrics;
-    float3 color = ControlledColor(p, metrics);
+    float3 color = ControlledColor(local, o, n, false, metrics);
+    if (!all(isfinite(o))) o = 0.0;
+
+    if ((Flags & NEURAL_FLAG_DIRECT_COMPOSITE) != 0 && DebugView == 0) {
+        uint hostY = FlipY != 0 ? (SourceExtent.y - 1u - tid.y) : tid.y;
+        uint hostIdx = hostY * SourceExtent.x + tid.x;
+        float4 hostSrc = PrepHostInput[hostIdx];
+        float3 proc = ApplySdrControlledToHost(hostSrc, o, color);
+        float3 origSafe = float3(Finite(hostSrc.r), Finite(hostSrc.g), Finite(hostSrc.b));
+        float3 finalRgb = (OutputView == 0 && OutputMix == 1.0) ? proc : ApplyViewColor(tid.x, origSafe, proc);
+        PrepHostOutput[hostIdx] = float4(finalRgb, hostSrc.a);
+        return;
+    }
+
     float3 residual = color - o;
     if (DebugView != 0 && DebugView != 6) {
-        float3 raw = ReducedDenoised.Load(int3(p, 0)).rgb - o;
+        float3 raw = n - o;
         if (DebugView == 1) color = saturate(0.5 + raw * 4.0);
         else if (DebugView == 2) color = saturate(0.5 + residual * 4.0);
         else if (DebugView == 3) color = saturate(0.5 + metrics.x * 4.0);
-        else if (DebugView == 4) color = saturate(length((RGBToLab(o + residual) - RGBToLab(o)).yz) * 4.0);
+        else if (DebugView == 4) color = saturate(length((DetailToLab(o + residual, false) - DetailToLab(o, false)).yz) * 4.0);
         else if (DebugView == 5) color = metrics.y;
         else if (DebugView == 7) color = metrics.z;
     }
@@ -512,16 +801,20 @@ void PrepareResidual(uint3 tid : SV_DispatchThreadID) {
 }
 
 // ============================================================================
-// Entry 6: UpsampleResidualHorizontal (Catmull-Rom 4-tap)
+// Entry 6: UpsampleResidualHorizontal (Catmull-Rom 4-tap + HDR anti-ringing)
 // ============================================================================
 Texture2D<float4> UpInputResidual : register(t0);
 RWTexture2D<float4> UpHorizontalResidual : register(u0);
 
 float CatmullRom(float x) {
     x = abs(x);
-    if (x < 1.0) return ((1.5 * x - 2.5) * x) * x + 1.0;
-    if (x < 2.0) return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
-    return 0.0;
+    float w = 0.0;
+    if (x < 1.0) {
+        w = ((1.5 * x - 2.5) * x) * x + 1.0;
+    } else if (x < 2.0) {
+        w = ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
+    }
+    return w;
 }
 
 [numthreads(8, 8, 1)]
@@ -534,39 +827,30 @@ void UpsampleResidualHorizontal(uint3 tid : SV_DispatchThreadID) {
     float reducedPosition = (float(tid.x) + 0.5) * float(TargetExtent.x) / float(SourceExtent.x) - 0.5;
     int center = int(floor(reducedPosition));
     float3 residual = 0.0;
+    float3 minTap = 65504.0;
+    float3 maxTap = -65504.0;
     float totalWeight = 0.0;
     [unroll] for (int x = -1; x <= 2; ++x) {
         float weight = CatmullRom(reducedPosition - float(center + x));
         int sampleX = clamp(center + x, 0, int(TargetExtent.x) - 1);
-        residual += UpInputResidual.Load(int3(sampleX, tid.y, 0)).rgb * weight;
+        float3 tap = UpInputResidual.Load(int3(sampleX, tid.y, 0)).rgb;
+        minTap = min(minTap, tap);
+        maxTap = max(maxTap, tap);
+        residual += tap * weight;
         totalWeight += weight;
     }
     residual /= abs(totalWeight) > 1e-6 ? totalWeight : 1.0;
+    if (IsHdrEncoding()) residual = clamp(residual, minTap, maxTap);
     UpHorizontalResidual[tid.xy] = float4(residual, 0.0);
 }
 
 // ============================================================================
-// Entry 7: CompositeToHostVertical (Catmull-Rom Y + Finalize + NetHost + View)
+// Entry 7: CompositeToHostVertical (Catmull-Rom Y + HDR anti-ringing + Backfill)
 // ============================================================================
 StructuredBuffer<float4> CompHostInput : register(t0);
 Texture2D<float4> CompProxyFull : register(t1);
 Texture2D<float4> CompHorizontalResidual : register(t2);
 RWStructuredBuffer<float4> CompHostOutput : register(u0);
-
-float3 ApplyViewColor(uint x, float3 orig, float3 proc) {
-    float3 blended = lerp(orig, proc, OutputMix);
-    if (OutputView == 1) {
-        return abs(blended - orig) * 10.0;
-    }
-    if (OutputView == 2) {
-        uint splitX = (uint)clamp(floor(SplitPosition * float(SourceExtent.x) + 0.5), 0.0, float(SourceExtent.x));
-        return x < splitX ? orig : blended;
-    }
-    if (OutputView == 3) {
-        return orig;
-    }
-    return blended;
-}
 
 [numthreads(8, 8, 1)]
 void CompositeToHostVertical(uint3 tid : SV_DispatchThreadID) {
@@ -574,6 +858,7 @@ void CompositeToHostVertical(uint3 tid : SV_DispatchThreadID) {
     uint hostY = FlipY != 0 ? (SourceExtent.y - 1 - tid.y) : tid.y;
     uint hostIdx = hostY * SourceExtent.x + tid.x;
     float4 hostSrc = CompHostInput[hostIdx];
+    bool isHdr = IsHdrEncoding();
 
     float3 residual = 0.0;
     if (SourceExtent.y == TargetExtent.y) {
@@ -581,17 +866,59 @@ void CompositeToHostVertical(uint3 tid : SV_DispatchThreadID) {
     } else {
         float reducedPosition = (float(tid.y) + 0.5) * float(TargetExtent.y) / float(SourceExtent.y) - 0.5;
         int center = int(floor(reducedPosition));
+        float3 minTap = 65504.0;
+        float3 maxTap = -65504.0;
         float totalWeight = 0.0;
         [unroll] for (int y = -1; y <= 2; ++y) {
             float weight = CatmullRom(reducedPosition - float(center + y));
             int sampleY = clamp(center + y, 0, int(TargetExtent.y) - 1);
-            residual += CompHorizontalResidual.Load(int3(tid.x, sampleY, 0)).rgb * weight;
+            float3 tap = CompHorizontalResidual.Load(int3(tid.x, sampleY, 0)).rgb;
+            minTap = min(minTap, tap);
+            maxTap = max(maxTap, tap);
+            residual += tap * weight;
             totalWeight += weight;
         }
         residual /= abs(totalWeight) > 1e-6 ? totalWeight : 1.0;
+        if (isHdr) residual = clamp(residual, minTap, maxTap);
     }
 
     float3 baseline = CompProxyFull.Load(int3(tid.xy, 0)).rgb;
+
+    if (isHdr) {
+        if (DebugView != 0 && DebugView != 6) {
+            CompHostOutput[hostIdx] = float4(saturate(residual), hostSrc.a);
+            return;
+        }
+        float3 deltaWorking = all(isfinite(residual)) ? residual : 0.0;
+        if ((Flags & NEURAL_FLAG_HDR_PROXY_RESIDUAL) != 0) {
+            float3 safeRes = all(isfinite(residual)) ? residual : 0.0;
+            if (ResidualMultiplier <= 0.0 || all(safeRes == 0.0)) {
+                deltaWorking = 0.0;
+            } else {
+                float3 baseProxy = saturate(float3(Finite(baseline.r), Finite(baseline.g), Finite(baseline.b)));
+                float3 targetProxy = saturate(baseProxy + safeRes);
+                float3 baseNorm = DecodeProxyNormalized(baseProxy);
+                float3 targetNorm = DecodeProxyNormalized(targetProxy);
+                deltaWorking = ((targetNorm - baseNorm) / max(PaperWhiteScale, 1e-6)) * saturate(HdrTransferStrength);
+            }
+        }
+        if (DebugView == 6) {
+            float3 unpremult = Premultiplied != 0
+                                   ? ((isfinite(hostSrc.a) && hostSrc.a > 1e-6) ? (hostSrc.rgb / hostSrc.a) : 0.0)
+                                   : hostSrc.rgb;
+            float3 candidateNorm = (HostLinear(unpremult) + deltaWorking) * PaperWhiteScale;
+            float peak = max(HdrPeakScale, 1.0);
+            bool inRange = all(isfinite(candidateNorm)) && all(candidateNorm >= 0.0) && all(candidateNorm <= peak);
+            float3 diag = inRange ? float3(1.0, 1.0, 1.0) : float3(0.5, 0.5, 0.5);
+            CompHostOutput[hostIdx] = float4(diag, hostSrc.a);
+            return;
+        }
+        float3 proc = ApplyHdrDeltaToHost(hostSrc, deltaWorking);
+        float3 origSafe = float3(Finite(hostSrc.r), Finite(hostSrc.g), Finite(hostSrc.b));
+        float3 finalRgb = (OutputView == 0 && OutputMix == 1.0) ? proc : ApplyViewColor(tid.x, origSafe, proc);
+        CompHostOutput[hostIdx] = float4(finalRgb, hostSrc.a);
+        return;
+    }
 
     if (DebugView != 0) {
         float3 diag = saturate(residual);
@@ -604,24 +931,7 @@ void CompositeToHostVertical(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    float gamutScale = 1.0;
-    float3 controlled = FinalizeSDRColor(baseline + residual, gamutScale);
-    float3 delta = 0.0;
-    if (ResidualMultiplier != 0.0 && any(controlled != baseline)) {
-        float3 a = DecodeNeuralProxy(baseline);
-        float3 b = DecodeNeuralProxy(controlled);
-        float hdrStr = IsHdrEncoding() ? saturate(HdrTransferStrength) : 1.0;
-        delta = (b - a) * hdrStr;
-        delta = float3(Finite(delta.r), Finite(delta.g), Finite(delta.b));
-    }
-
-    float gain = Premultiplied != 0 ? ((isfinite(hostSrc.a) && hostSrc.a > 1e-6) ? hostSrc.a : 0.0) : 1.0;
-    float3 correction = delta * gain;
-    float3 proc;
-    proc.r = isfinite(hostSrc.r) ? (correction.r == 0.0 ? hostSrc.r : hostSrc.r + correction.r) : 0.0;
-    proc.g = isfinite(hostSrc.g) ? (correction.g == 0.0 ? hostSrc.g : hostSrc.g + correction.g) : 0.0;
-    proc.b = isfinite(hostSrc.b) ? (correction.b == 0.0 ? hostSrc.b : hostSrc.b + correction.b) : 0.0;
-
+    float3 proc = ApplySdrControlledToHost(hostSrc, baseline, baseline + residual);
     float3 origSafe = float3(Finite(hostSrc.r), Finite(hostSrc.g), Finite(hostSrc.b));
     float3 finalRgb = (OutputView == 0 && OutputMix == 1.0) ? proc : ApplyViewColor(tid.x, origSafe, proc);
     CompHostOutput[hostIdx] = float4(finalRgb, hostSrc.a);
@@ -643,8 +953,8 @@ void ApplyOutputView(uint3 tid : SV_DispatchThreadID) {
     float4 procIn = ViewProcInput[hostIdx];
     float3 origSafe = float3(Finite(orig.r), Finite(orig.g), Finite(orig.b));
     float3 procSafe;
-    if (Padding0 != 0) {
-        // Padding0 == 1: ViewProcInput holds TemporalGpu stabilized delta.
+    if ((Flags & NEURAL_FLAG_ADD_DELTA_MODE) != 0) {
+        // ViewProcInput holds TemporalGpu stabilized delta.
         float3 d = procIn.rgb;
         float3 v = orig.rgb + d;
         procSafe.r = isfinite(v.r) ? (d.r == 0.0 ? orig.r : v.r) : origSafe.r;
@@ -717,7 +1027,7 @@ void PackProxyToLinearRgba8(uint3 tid : SV_DispatchThreadID) {
 // Reuses NeuralParams fields:
 //   InputEncoding = grid (2 or 4)
 //   Premultiplied = sparseW, FlipY = sparseH
-//   WriteGuide    = flags (bit0=bidir, bit1=cost, bit2=writeFull, bit3=fullOnly)
+//   Flags         = NEURAL_FLAG_NVOF_* bits
 // ============================================================================
 StructuredBuffer<uint> NvofFwdSparse : register(t0);
 StructuredBuffer<uint> NvofBwdSparse : register(t1);
@@ -774,11 +1084,10 @@ float SampleNvofCost(StructuredBuffer<uint> buf, float px, float py, float grid,
 
 [numthreads(8, 8, 1)]
 void DensifyNvofToMotion(uint3 tid : SV_DispatchThreadID) {
-    uint flags = WriteGuide;
-    bool bidir = (flags & 1u) != 0;
-    bool hasCost = (flags & 2u) != 0;
-    bool writeFull = (flags & 4u) != 0;
-    bool fullOnly = (flags & 8u) != 0;
+    bool bidir = (Flags & NEURAL_FLAG_NVOF_BIDIR) != 0;
+    bool hasCost = (Flags & NEURAL_FLAG_NVOF_HAS_COST) != 0;
+    bool writeFull = (Flags & NEURAL_FLAG_NVOF_WRITE_FULL) != 0;
+    bool fullOnly = (Flags & NEURAL_FLAG_NVOF_FULL_ONLY) != 0;
 
     uint2 dispatchExtent = fullOnly ? SourceExtent : TargetExtent;
     if (any(tid.xy >= dispatchExtent)) return;
@@ -850,16 +1159,16 @@ void PrepareTemporalInput(uint3 tid : SV_DispatchThreadID) {
         cand = valid ? (cand / a) : 0.0;
     }
 
-    float3 proxy = EncodeNeuralProxy(rgb);
-    uint r = (uint)clamp(floor(proxy.r * 255.0 + 0.5), 0.0, 255.0);
-    uint g = (uint)clamp(floor(proxy.g * 255.0 + 0.5), 0.0, 255.0);
-    uint b = (uint)clamp(floor(proxy.b * 255.0 + 0.5), 0.0, 255.0);
+    float3 guideVal = EncodeTemporalGuide(rgb);
+    uint r = (uint)clamp(floor(guideVal.r * 255.0 + 0.5), 0.0, 255.0);
+    uint g = (uint)clamp(floor(guideVal.g * 255.0 + 0.5), 0.0, 255.0);
+    uint b = (uint)clamp(floor(guideVal.b * 255.0 + 0.5), 0.0, 255.0);
     uint alpha = valid ? 255u : 0u;
     TempGuideOut[idx] = r | (g << 8) | (b << 16) | (alpha << 24);
 
     float observed = 1.0;
-    if (Padding0 != 0) {
-        float3 now = EncodeNeuralProxy(cand);
+    if ((Flags & NEURAL_FLAG_IS_FLOW_PLUS) != 0) {
+        float3 now = EncodeTemporalGuide(cand);
         float3 base = float3(float(r), float(g), float(b)) / 255.0;
         float3 diff = abs(now - base);
         float e = max(diff.r, max(diff.g, diff.b));
@@ -867,4 +1176,40 @@ void PrepareTemporalInput(uint3 tid : SV_DispatchThreadID) {
         observed = v * v * (3.0 - 2.0 * v);
     }
     TempCurrentOut[idx] = float4(delta, observed);
+}
+
+// ============================================================================
+// Entry 13: CopyMotionTexToBuffer (Laminar Texture2D<float2> -> TemporalGpu buffer)
+// ============================================================================
+Texture2D<float2> CopyMotionInTex : register(t0);
+RWStructuredBuffer<float2> CopyMotionOutBuf : register(u0);
+
+[numthreads(8, 8, 1)]
+void CopyMotionTexToBuffer(uint3 tid : SV_DispatchThreadID) {
+    if (any(tid.xy >= SourceExtent)) return;
+    float2 mv;
+    if (TargetExtent.x == SourceExtent.x && TargetExtent.y == SourceExtent.y) {
+        mv = CopyMotionInTex.Load(int3(tid.xy, 0));
+    } else {
+        float2 srcPos = (float2(tid.xy) + 0.5) * float2(TargetExtent) / float2(SourceExtent) - 0.5;
+        int2 i0 = int2(floor(srcPos));
+        float2 f = srcPos - float2(i0);
+        int2 maxCoord = int2(TargetExtent) - 1;
+        int2 c00 = clamp(i0, int2(0, 0), maxCoord);
+        int2 c10 = clamp(i0 + int2(1, 0), int2(0, 0), maxCoord);
+        int2 c01 = clamp(i0 + int2(0, 1), int2(0, 0), maxCoord);
+        int2 c11 = clamp(i0 + int2(1, 1), int2(0, 0), maxCoord);
+        float2 v00 = CopyMotionInTex.Load(int3(c00, 0));
+        float2 v10 = CopyMotionInTex.Load(int3(c10, 0));
+        float2 v01 = CopyMotionInTex.Load(int3(c01, 0));
+        float2 v11 = CopyMotionInTex.Load(int3(c11, 0));
+        if (!all(isfinite(v00))) v00 = 0.0;
+        if (!all(isfinite(v10))) v10 = 0.0;
+        if (!all(isfinite(v01))) v01 = 0.0;
+        if (!all(isfinite(v11))) v11 = 0.0;
+        mv = lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
+        mv *= float2(SourceExtent) / float2(TargetExtent);
+    }
+    if (!all(isfinite(mv))) mv = 0.0;
+    CopyMotionOutBuf[tid.y * SourceExtent.x + tid.x] = clamp(mv, -65504.0, 65504.0);
 }

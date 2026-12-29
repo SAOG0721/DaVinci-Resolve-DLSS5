@@ -131,6 +131,24 @@ int main() {
                           << mx << "," << my << ")\n";
                 require(std::abs(mx + dx) < 1.25f && std::abs(my + dy) < 1.25f,
                         "Translation direction/units mismatch");
+                if (method == 2 && q == 0) {
+                    // CPU NVOF q==1 (Performance) unidirectional parity: verify confidence is finite
+                    // in [0, 1] and duplicate frame collapses to ~0 motion.
+                    const auto& conf = flow.lastConfidence();
+                    for (float cv : conf)
+                        require(std::isfinite(cv) && cv >= 0.0f && cv <= 1.0f,
+                                "CPU NVOF q==1 confidence out of [0,1]");
+                    auto zeroFlow = flow.estimate(current, current, w, h, codec, settings);
+                    std::vector<float> zxs, zys;
+                    for (int y = 40; y < h - 40; ++y)
+                        for (int x = 40; x < w - 40; ++x) {
+                            const auto i = (static_cast<std::size_t>(y) * w + x) * 2;
+                            zxs.push_back(zeroFlow[i]);
+                            zys.push_back(zeroFlow[i + 1]);
+                        }
+                    require(std::abs(median(zxs)) < 0.5f && std::abs(median(zys)) < 0.5f,
+                            "CPU NVOF q==1 duplicate frame did not zero-lock");
+                }
                 if (method == 1) {
                     auto stable = flow.estimate(current, current, w, h, codec, settings);
                     for (int y = 40; y < h - 40; ++y)
@@ -159,7 +177,77 @@ int main() {
                             runtime.lastError().c_str());
                 }
             }
-        std::cout << "External + AMDOF/NVOF profiles + real NGX motion contracts passed\n";
+
+        // --- v0.6.0 Project Laminar v0.5.0 optical flow profiles ---
+        struct LaminarCase {
+            FlowMethod method;
+            int quality;
+            const char* label;
+        };
+        const LaminarCase laminarCases[] = {
+            {FlowMethod::LaminarDis, 0, "Laminar DIS++ Fast"},
+            {FlowMethod::LaminarDis, 1, "Laminar DIS++ Balanced"},
+            {FlowMethod::LaminarDis, 2, "Laminar DIS++ Quality"},
+            {FlowMethod::LaminarCpmLk, 2, "Laminar CPM-LK Quality"},
+        };
+        auto medianVal = [](std::vector<float>& v) {
+            auto m = v.begin() + v.size() / 2;
+            std::nth_element(v.begin(), m, v.end());
+            return *m;
+        };
+        for (const auto& lc : laminarCases) {
+            OpticalFlow flow;
+            FlowSettings settings;
+            settings.method = lc.method;
+            settings.laminarQuality = lc.quality;
+            auto result = flow.estimate(current, previous, w, h, codec, settings);
+            require(result.size() == w * h * 2, "Wrong Laminar estimated motion extent");
+            std::vector<float> xs, ys;
+            for (int y = 40; y < h - 40; ++y)
+                for (int x = 40; x < w - 40; ++x) {
+                    const auto i = (static_cast<std::size_t>(y) * w + x) * 2;
+                    require(std::isfinite(result[i]) && std::isfinite(result[i + 1]),
+                            "Non-finite Laminar optical flow");
+                    xs.push_back(result[i]);
+                    ys.push_back(result[i + 1]);
+                }
+            const float mx = medianVal(xs), my = medianVal(ys);
+            std::cout << lc.label << " median=(" << mx << "," << my << ")\n";
+            require(std::abs(mx + dx) < 1.25f && std::abs(my + dy) < 1.25f,
+                    "Laminar curr->prev sign/direction/units mismatch");
+
+            // Duplicate frame zero-lock
+            auto dup = flow.estimate(current, current, w, h, codec, settings);
+            std::vector<float> dxs, dys;
+            for (int y = 40; y < h - 40; ++y)
+                for (int x = 40; x < w - 40; ++x) {
+                    const auto i = (static_cast<std::size_t>(y) * w + x) * 2;
+                    require(std::isfinite(dup[i]) && std::isfinite(dup[i + 1]),
+                            "Non-finite Laminar duplicate flow");
+                    dxs.push_back(dup[i]);
+                    dys.push_back(dup[i + 1]);
+                }
+            const float dmx = medianVal(dxs), dmy = medianVal(dys);
+            require(std::abs(dmx) < 0.5f && std::abs(dmy) < 0.5f,
+                    "Laminar duplicate frame did not zero-lock");
+
+            // Feed Laminar motion into real NGX 3-pass runtime on Quality presets
+            if (lc.quality == 2) {
+                Feature18Runtime runtime;
+                std::vector<float> output(current.size());
+                codec.passCount = 3;
+                require(runtime.process(previous.data(), w * 16, output.data(), w * 16, w, h, codec,
+                                        true, true),
+                        runtime.lastError().c_str());
+                require(runtime.process(current.data(), w * 16, output.data(), w * 16, w, h, codec,
+                                        false, true, result.data()),
+                        runtime.lastError().c_str());
+                require(std::all_of(output.begin(), output.end(),
+                                    [](float v) { return std::isfinite(v); }),
+                        "NR with Laminar motion produced non-finite output");
+            }
+        }
+        std::cout << "External + AMDOF/NVOF/Laminar profiles + real NGX motion contracts passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

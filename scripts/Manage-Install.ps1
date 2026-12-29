@@ -157,7 +157,7 @@ try {
                   (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'ResolveDlss5.ofx.bundle\Contents\package.json'))) {
             $PackageRoot = $PSScriptRoot
         } else {
-            $PackageRoot = Join-Path $PSScriptRoot '..\dist\0.5.0'
+            $PackageRoot = Join-Path $PSScriptRoot '..\dist\0.6.0'
         }
     }
     $resolvedPackage = Resolve-FullPath $PackageRoot
@@ -244,7 +244,7 @@ try {
     if ((Get-Sha256Upper $sourcePlugin) -ne ([string]$manifest.PluginSHA256).ToUpperInvariant()) {
         throw 'Candidate plugin hash mismatch'
     }
-    if ($manifest.Version -notin @('0.5.0', '0.4.1', '0.4.0')) {
+    if ($manifest.Version -notin @('0.6.0', '0.5.0', '0.4.1', '0.4.0')) {
         throw 'Unsupported package manifest version'
     }
 

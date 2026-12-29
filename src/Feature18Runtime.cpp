@@ -28,6 +28,7 @@
 #include "ColorPipeline.h"
 #include "FastHash.h"
 #include "GpuResourcePool.h"
+#include "LaminarFlow.h"
 #include "NeuralGpuPipeline.h"
 #include "ParallelRows.h"
 
@@ -39,7 +40,7 @@ using Microsoft::WRL::ComPtr;
 constexpr NVSDK_NGX_Feature kFeatureDlssNr = static_cast<NVSDK_NGX_Feature>(18);
 constexpr unsigned long long kSignedSnippetApplicationId = 0x0876232Cull;
 constexpr char kProjectId[] = "7c134ab9-9677-4af5-a2b2-bca943350861";
-constexpr char kEngineVersion[] = "Resolve-DLSS5-0.5";
+constexpr char kEngineVersion[] = "Resolve-DLSS5-0.6";
 constexpr DWORD kFenceTimeoutMs = 10000;
 
 using SnippetInitExtFn = NVSDK_NGX_Result(NVSDK_CONV*)(unsigned long long, const wchar_t*,
@@ -651,6 +652,7 @@ struct Feature18Runtime::Impl {
     std::uint64_t fenceValue = 0;
     std::uint64_t evaluateCount = 0;
     std::unique_ptr<NeuralGpuPipeline> gpuPipeline;
+    LaminarFlow laminarFlow;
 
     // GPU textures & buffers
     ComPtr<ID3D12Resource> proxyFull;      // SourceExtent R8G8B8A8_UNORM
@@ -672,6 +674,8 @@ struct Feature18Runtime::Impl {
     ComPtr<ID3D12Resource> tempGuideBuf;       // SourceExtent uint DEFAULT UAV
     ComPtr<ID3D12Resource> tempDeltaOutBuf;    // SourceExtent float4 DEFAULT UAV
     ComPtr<ID3D12Resource> gpuFullMotionBuf;   // SourceExtent float2 DEFAULT UAV
+    bool gpuFullMotionValid = false;
+    bool tempDeltaOutValid = false;
 
     float* mappedHostInput = nullptr;
     float* mappedMotionBuf = nullptr;
@@ -708,6 +712,8 @@ struct Feature18Runtime::Impl {
         cachedPassCount = 0;
         gpuCacheValid = false;
         gpuCachedPassCount = 0;
+        gpuFullMotionValid = false;
+        tempDeltaOutValid = false;
     }
 
     bool ensureGpuTemporalScratch() {
@@ -973,6 +979,7 @@ struct Feature18Runtime::Impl {
         } catch (const std::exception& e) {
             return fail(std::string("Create NeuralGpuPipeline failed: ") + e.what());
         }
+        laminarFlow.setSharedDevice(device.Get(), session->adapterLuid);
         return true;
     }
 
@@ -1256,11 +1263,14 @@ struct Feature18Runtime::Impl {
         }
         mappedConfBuf = nullptr;
 
+        laminarFlow.setSharedDevice(nullptr, {});
         gpuPipeline.reset();
         gpuFullMotionBuf.Reset();
         tempDeltaOutBuf.Reset();
         tempGuideBuf.Reset();
         tempCurrentBuf.Reset();
+        gpuFullMotionValid = false;
+        tempDeltaOutValid = false;
         proxyReadback.Reset();
         confBufUpload.Reset();
         motionBufUpload.Reset();
@@ -1300,8 +1310,36 @@ struct Feature18Runtime::Impl {
                         int startPassIndex, bool returnNeuralProxy,
                         const GpuSparseNvofInput* sparseNvof = nullptr,
                         const GpuTemporalInput* gpuTemporal = nullptr,
-                        bool proxyAlreadyPrepared = false) {
+                        bool proxyAlreadyPrepared = false,
+                        ID3D12Resource* laminarMotionTex = nullptr,
+                        const GpuFrameCacheKey* cacheKey = nullptr) {
         const bool scaled = (targetWidth != width || targetHeight != height);
+
+        const bool useGpuTemporal =
+            (!returnNeuralProxy && gpuTemporal && gpuTemporal->enabled && gpuTemporal->recordCallback);
+        const bool useSparseNvof = (sparseNvof != nullptr && sparseNvof->fwdSparse != nullptr);
+        const bool useLaminarMotion = (laminarMotionTex != nullptr);
+        const bool reuseTemporalDelta =
+            (useGpuTemporal && gpuTemporal->reuseLastDelta && tempDeltaOutValid &&
+             startPassIndex >= passCount);
+
+        if (reuseTemporalDelta) {
+            auto deltaToSrv =
+                transitionBarrier(tempDeltaOutBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            commandList->ResourceBarrier(1, &deltaToSrv);
+
+            gpuPipeline->recordApplyOutputView(commandList.Get(), hostInputRes,
+                                               tempDeltaOutBuf.Get(), hostOutputRes, width, height,
+                                               postOpts, true);
+
+            auto deltaToUav =
+                transitionBarrier(tempDeltaOutBuf.Get(),
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            commandList->ResourceBarrier(1, &deltaToUav);
+            return true;
+        }
 
         // 1. Encode host float4 -> ProxyFull (only if we need to run >= 1 pass and not prepared in Phase A)
         if (startPassIndex == 0 && !proxyAlreadyPrepared) {
@@ -1338,39 +1376,75 @@ struct Feature18Runtime::Impl {
             }
         }
 
-        const bool useGpuTemporal =
-            (!returnNeuralProxy && gpuTemporal && gpuTemporal->enabled && gpuTemporal->recordCallback);
-        const bool useSparseNvof = (sparseNvof != nullptr && sparseNvof->fwdSparse != nullptr);
-        const bool needFullMotionBuf = useGpuTemporal && gpuTemporal->needsMotion && useSparseNvof;
         if (useGpuTemporal && !ensureGpuTemporalScratch()) {
             return false;
         }
+        bool passFullMotionToTemporal = false;
 
         // 2. Run NGX passes [startPassIndex .. passCount - 1]
         if (startPassIndex < passCount) {
-            auto motionToUav = transitionBarrier(motion.Get(), D3D12_RESOURCE_STATE_COMMON,
-                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            commandList->ResourceBarrier(1, &motionToUav);
-            if (useSparseNvof) {
-                gpuPipeline->recordDensifyNvofToMotion(
-                    commandList.Get(), sparseNvof->fwdSparse, sparseNvof->bwdSparse,
-                    sparseNvof->fwdCost, sparseNvof->bwdCost, motion.Get(),
-                    needFullMotionBuf ? gpuFullMotionBuf.Get() : nullptr, width, height,
-                    targetWidth, targetHeight, sparseNvof->grid, sparseNvof->bidirectional,
-                    sparseNvof->costEnabled);
-            } else {
-                gpuPipeline->recordDownsampleGuidance(
-                    commandList.Get(), motionBufUpload.Get(), confBufUpload.Get(), motion.Get(),
-                    width, height, targetWidth, targetHeight, hasMotion, hasConfidence);
-            }
+            gpuFullMotionValid = false;
+            const bool needNvofFullMotion =
+                useGpuTemporal && gpuTemporal->needsMotion && useSparseNvof;
+            const bool needLaminarFullMotion =
+                useGpuTemporal && gpuTemporal->needsMotion && useLaminarMotion;
 
-            D3D12_RESOURCE_BARRIER beforeNgx[2]{
-                transitionBarrier(motion.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                transitionBarrier(depth.Get(), D3D12_RESOURCE_STATE_COMMON,
-                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            };
-            commandList->ResourceBarrier(2, beforeNgx);
+            if (useLaminarMotion) {
+                D3D12_RESOURCE_BARRIER copyIn[2]{
+                    transitionBarrier(laminarMotionTex, D3D12_RESOURCE_STATE_COMMON,
+                                      D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transitionBarrier(motion.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                      D3D12_RESOURCE_STATE_COPY_DEST),
+                };
+                commandList->ResourceBarrier(2, copyIn);
+                commandList->CopyResource(motion.Get(), laminarMotionTex);
+
+                D3D12_RESOURCE_BARRIER afterCopy[3]{
+                    transitionBarrier(laminarMotionTex, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                      D3D12_RESOURCE_STATE_COMMON),
+                    transitionBarrier(motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    transitionBarrier(depth.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                };
+                commandList->ResourceBarrier(3, afterCopy);
+
+                if (needLaminarFullMotion) {
+                    gpuPipeline->recordCopyMotionTexToBuffer(
+                        commandList.Get(), motion.Get(), gpuFullMotionBuf.Get(), targetWidth,
+                        targetHeight, width, height);
+                    gpuFullMotionValid = true;
+                    passFullMotionToTemporal = true;
+                }
+            } else {
+                auto motionToUav = transitionBarrier(motion.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                commandList->ResourceBarrier(1, &motionToUav);
+                if (useSparseNvof) {
+                    gpuPipeline->recordDensifyNvofToMotion(
+                        commandList.Get(), sparseNvof->fwdSparse, sparseNvof->bwdSparse,
+                        sparseNvof->fwdCost, sparseNvof->bwdCost, motion.Get(),
+                        needNvofFullMotion ? gpuFullMotionBuf.Get() : nullptr, width, height,
+                        targetWidth, targetHeight, sparseNvof->grid, sparseNvof->bidirectional,
+                        sparseNvof->costEnabled);
+                    if (needNvofFullMotion) {
+                        gpuFullMotionValid = true;
+                        passFullMotionToTemporal = true;
+                    }
+                } else {
+                    gpuPipeline->recordDownsampleGuidance(
+                        commandList.Get(), motionBufUpload.Get(), confBufUpload.Get(), motion.Get(),
+                        width, height, targetWidth, targetHeight, hasMotion, hasConfidence);
+                }
+
+                D3D12_RESOURCE_BARRIER beforeNgx[2]{
+                    transitionBarrier(motion.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    transitionBarrier(depth.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                };
+                commandList->ResourceBarrier(2, beforeNgx);
+            }
 
             ID3D12Resource* previous =
                 startPassIndex == 0
@@ -1459,6 +1533,27 @@ struct Feature18Runtime::Impl {
             auto toSrv = transitionBarrier(finalPassOut, D3D12_RESOURCE_STATE_COMMON,
                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             commandList->ResourceBarrier(1, &toSrv);
+
+            if (useGpuTemporal && gpuTemporal->needsMotion) {
+                if (gpuFullMotionValid && gpuFullMotionBuf) {
+                    passFullMotionToTemporal = true;
+                } else if (cacheKey && cacheKey->valid && cacheKey->flowMethod != 0 &&
+                           cacheKey->hasRef) {
+                    auto motToSrv = transitionBarrier(
+                        motion.Get(), D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    commandList->ResourceBarrier(1, &motToSrv);
+                    gpuPipeline->recordCopyMotionTexToBuffer(
+                        commandList.Get(), motion.Get(), gpuFullMotionBuf.Get(), targetWidth,
+                        targetHeight, width, height);
+                    auto motToCommon = transitionBarrier(
+                        motion.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COMMON);
+                    commandList->ResourceBarrier(1, &motToCommon);
+                    gpuFullMotionValid = true;
+                    passFullMotionToTemporal = true;
+                }
+            }
         }
 
         ID3D12Resource* finalPassOut =
@@ -1515,12 +1610,13 @@ struct Feature18Runtime::Impl {
                 transitionBarrier(gpuFullMotionBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             };
-            commandList->ResourceBarrier(needFullMotionBuf ? 3 : 2, tempToSrv);
+            commandList->ResourceBarrier(passFullMotionToTemporal ? 3 : 2, tempToSrv);
 
             gpuTemporal->recordCallback(
                 commandList.Get(), tempCurrentBuf.Get(), tempGuideBuf.Get(),
-                needFullMotionBuf ? gpuFullMotionBuf.Get() : nullptr, tempDeltaOutBuf.Get(),
+                passFullMotionToTemporal ? gpuFullMotionBuf.Get() : nullptr, tempDeltaOutBuf.Get(),
                 fence.Get(), fenceValue + 1);
+            tempDeltaOutValid = true;
 
             auto deltaToSrv =
                 transitionBarrier(tempDeltaOutBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1548,7 +1644,7 @@ struct Feature18Runtime::Impl {
                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             };
-            commandList->ResourceBarrier(needFullMotionBuf ? 5 : 4, restoreTemp);
+            commandList->ResourceBarrier(passFullMotionToTemporal ? 5 : 4, restoreTemp);
 
             D3D12_RESOURCE_BARRIER restore[3]{
                 transitionBarrier(finalPassOut, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -1560,6 +1656,7 @@ struct Feature18Runtime::Impl {
             };
             commandList->ResourceBarrier(scaled ? 3 : 2, restore);
         } else {
+            tempDeltaOutValid = false;
             gpuPipeline->recordDetailAndComposite(
                 commandList.Get(), hostInputRes, proxyFull.Get(), input.Get(), finalPassOut,
                 hostOutputRes, width, height, targetWidth, targetHeight, settings, postOpts);
@@ -1875,33 +1972,143 @@ struct Feature18Runtime::Impl {
                            const float* motionConfidenceTopLeft, RuntimeTimings* timings,
                            const GpuSparseNvofInput* sparseNvof,
                            const GpuTemporalInput* gpuTemporal, const GpuFrameCacheKey* cacheKey,
-                           bool proxyAlreadyPrepared) {
+                           bool proxyAlreadyPrepared, const GpuLaminarInput* laminarInput) {
         using Clock = std::chrono::steady_clock;
         const auto prepStart = Clock::now();
         const std::size_t pixelCount = static_cast<std::size_t>(width) * height;
         const bool hasMotion = (motionTopLeft != nullptr);
         const bool hasConfidence = (hasMotion && motionConfidenceTopLeft != nullptr);
-        if (hasMotion && !(sparseNvof && sparseNvof->fwdSparse)) {
+
+        // CPU pass cache is invalidated; compute GPU pass-suffix cache start pass
+        cacheValid = false;
+        cachedPassCount = 0;
+        const int startPass = computeGpuStartPassIndex(cacheKey, settings, resetHistory);
+        const bool useLaminar =
+            (laminarInput != nullptr && laminarInput->enabled && startPass < passCount);
+
+        if (hasMotion && !(sparseNvof && sparseNvof->fwdSparse) && !useLaminar) {
             std::memcpy(mappedMotionBuf, motionTopLeft, pixelCount * 2 * sizeof(float));
             if (hasConfidence) {
                 std::memcpy(mappedConfBuf, motionConfidenceTopLeft, pixelCount * sizeof(float));
             }
         }
 
-        // Wait on previous frame's command allocator before resetting (Phase A already waited if run)
-        if (!proxyAlreadyPrepared) {
+        ID3D12Resource* lamMotion12 = nullptr;
+        bool externalFenceAlreadyWaited = false;
+        bool effectiveProxyPrepared = proxyAlreadyPrepared;
+
+        if (useLaminar) {
+            if (!waitForQueue()) return false;
+            HRESULT hr = allocatorPhaseA->Reset();
+            if (SUCCEEDED(hr)) {
+                hr = commandListPhaseA->Reset(allocatorPhaseA.Get(), nullptr);
+            }
+            if (FAILED(hr)) return failHr("Reset Laminar Phase A command list", hr);
+
+            ID3D12Resource* lamCurr12 = nullptr;
+            ID3D12Resource* lamPrev12 = nullptr;
+            if (!laminarFlow.prepareSharedInputs(targetWidth, targetHeight, &lamCurr12,
+                                                 &lamPrev12)) {
+                commandListPhaseA->Close();
+                return fail("LaminarFlow::prepareSharedInputs failed: " + laminarFlow.lastError());
+            }
+
+            const bool scaled = (targetWidth != width || targetHeight != height);
+            auto encodeAndCopyToLaminar = [&](ID3D12Resource* hostBuf, ID3D12Resource* dstLam12) {
+                auto proxyToUav = transitionBarrier(proxyFull.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                commandListPhaseA->ResourceBarrier(1, &proxyToUav);
+                gpuPipeline->recordEncodeHostToProxy(commandListPhaseA.Get(), hostBuf,
+                                                     proxyFull.Get(), nullptr, width, height,
+                                                     settings, postOpts);
+                if (scaled) {
+                    D3D12_RESOURCE_BARRIER toDs[2]{
+                        transitionBarrier(proxyFull.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        transitionBarrier(input.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    };
+                    commandListPhaseA->ResourceBarrier(2, toDs);
+                    gpuPipeline->recordDownsampleColor(commandListPhaseA.Get(), proxyFull.Get(),
+                                                       input.Get(), width, height, targetWidth,
+                                                       targetHeight);
+                    D3D12_RESOURCE_BARRIER toCopy[3]{
+                        transitionBarrier(input.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transitionBarrier(proxyFull.Get(),
+                                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                          D3D12_RESOURCE_STATE_COMMON),
+                        transitionBarrier(dstLam12, D3D12_RESOURCE_STATE_COMMON,
+                                          D3D12_RESOURCE_STATE_COPY_DEST),
+                    };
+                    commandListPhaseA->ResourceBarrier(3, toCopy);
+                    commandListPhaseA->CopyResource(dstLam12, input.Get());
+                    D3D12_RESOURCE_BARRIER backCommon[2]{
+                        transitionBarrier(input.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                          D3D12_RESOURCE_STATE_COMMON),
+                        transitionBarrier(dstLam12, D3D12_RESOURCE_STATE_COPY_DEST,
+                                          D3D12_RESOURCE_STATE_COMMON),
+                    };
+                    commandListPhaseA->ResourceBarrier(2, backCommon);
+                } else {
+                    D3D12_RESOURCE_BARRIER toCopy[2]{
+                        transitionBarrier(proxyFull.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transitionBarrier(dstLam12, D3D12_RESOURCE_STATE_COMMON,
+                                          D3D12_RESOURCE_STATE_COPY_DEST),
+                    };
+                    commandListPhaseA->ResourceBarrier(2, toCopy);
+                    commandListPhaseA->CopyResource(dstLam12, proxyFull.Get());
+                    D3D12_RESOURCE_BARRIER backCommon[2]{
+                        transitionBarrier(proxyFull.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                          D3D12_RESOURCE_STATE_COMMON),
+                        transitionBarrier(dstLam12, D3D12_RESOURCE_STATE_COPY_DEST,
+                                          D3D12_RESOURCE_STATE_COMMON),
+                    };
+                    commandListPhaseA->ResourceBarrier(2, backCommon);
+                }
+            };
+
+            const bool feedPrevFirst = laminarInput->hasPrevFrame && !laminarInput->reusePrev &&
+                                       laminarInput->sharedRefInput != nullptr;
+            if (feedPrevFirst) {
+                encodeAndCopyToLaminar(laminarInput->sharedRefInput, lamPrev12);
+            }
+            encodeAndCopyToLaminar(sharedHostInput, lamCurr12);
+
+            hr = commandListPhaseA->Close();
+            if (FAILED(hr)) return failHr("Close Laminar Phase A command list", hr);
+
+            if (externalFence && waitValue > 0) {
+                const HRESULT waitHr = queue->Wait(externalFence, waitValue);
+                if (FAILED(waitHr)) return failHr("Laminar Phase A wait on CUDA fence", waitHr);
+                externalFenceAlreadyWaited = true;
+            }
+            ID3D12CommandList* listsA[]{commandListPhaseA.Get()};
+            const std::uint64_t internalFenceVal = fenceValue + 1;
+            for (auto& lease : leases) lease.submitted(fence.Get(), internalFenceVal);
+            if (gpuPipeline) gpuPipeline->markSubmitted(fence.Get(), internalFenceVal);
+            queue->ExecuteCommandLists(1, listsA);
+
+            const bool forceReset =
+                !laminarInput->hasPrevFrame || resetHistory ||
+                (!laminarInput->reusePrev && !feedPrevFirst);
+            if (!laminarFlow.executeShared(queue.Get(), targetWidth, targetHeight,
+                                           laminarInput->useCpmLk, laminarInput->quality,
+                                           feedPrevFirst, forceReset, &lamMotion12)) {
+                return fail("LaminarFlow::executeShared failed: " + laminarFlow.lastError());
+            }
+            effectiveProxyPrepared = true;
+        } else if (!proxyAlreadyPrepared) {
+            // Wait on previous frame's command allocator before resetting (Phase A already waited if run)
             if (!waitForQueue()) return false;
         }
-        if (!resetCommandList()) return false;
 
-        // CPU pass cache is invalidated; compute GPU pass-suffix cache start pass
-        cacheValid = false;
-        cachedPassCount = 0;
-        const int startPass = computeGpuStartPassIndex(cacheKey, settings, resetHistory);
+        if (!resetCommandList()) return false;
 
         if (!recordPipeline(sharedHostInput, sharedHostOutput, settings, postOpts, resetHistory,
                             hasMotion, hasConfidence, startPass, false, sparseNvof, gpuTemporal,
-                            proxyAlreadyPrepared)) {
+                            effectiveProxyPrepared, lamMotion12, cacheKey)) {
             return false;
         }
 
@@ -1916,7 +2123,7 @@ struct Feature18Runtime::Impl {
             timings->passesExecuted = std::max(0, passCount - startPass);
         }
 
-        if (externalFence && waitValue > 0) {
+        if (externalFence && waitValue > 0 && !externalFenceAlreadyWaited) {
             const HRESULT waitHr = queue->Wait(externalFence, waitValue);
             if (FAILED(waitHr)) return failHr("Queue wait on CUDA shared fence", waitHr);
         }
@@ -2118,7 +2325,8 @@ bool Feature18Runtime::processGpuBuffers(ID3D12Resource* sharedHostInput,
                                          const GpuSparseNvofInput* sparseNvof,
                                          const GpuTemporalInput* gpuTemporal,
                                          const GpuFrameCacheKey* cacheKey,
-                                         bool proxyAlreadyPrepared) {
+                                         bool proxyAlreadyPrepared,
+                                         const GpuLaminarInput* laminarInput) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     if (timings) *timings = {};
@@ -2145,7 +2353,7 @@ bool Feature18Runtime::processGpuBuffers(ID3D12Resource* sharedHostInput,
                                   resetHistory || configurationChanged, externalFence, waitValue,
                                   signalValue, syncCpu, motionTopLeft, motionConfidenceTopLeft,
                                   timings, sparseNvof, gpuTemporal, cacheKey,
-                                  proxyAlreadyPrepared)) {
+                                  proxyAlreadyPrepared, laminarInput)) {
         impl_->failureLatched = true;
         return false;
     }
@@ -2164,6 +2372,9 @@ bool Feature18Runtime::ensureDevice() {
 }
 ID3D12Device* Feature18Runtime::deviceForPostprocessing() const noexcept {
     return impl_->device.Get();
+}
+std::shared_ptr<GpuResourcePool> Feature18Runtime::resourcePool() const noexcept {
+    return impl_->session ? impl_->session->pool : nullptr;
 }
 ID3D12CommandQueue* Feature18Runtime::commandQueue() const noexcept { return impl_->queue.Get(); }
 LUID Feature18Runtime::adapterLuid() const noexcept {
@@ -2196,6 +2407,7 @@ std::string Feature18Runtime::runtimeStatus(bool cudaBridgeActive) const {
 void Feature18Runtime::reset() {
     std::scoped_lock executionLock(g_runtimeExecutionMutex);
     std::scoped_lock lock(impl_->mutex);
+    impl_->laminarFlow.reset();
     impl_->shutdown();
     impl_->failureLatched = false;
     impl_->lastError.clear();

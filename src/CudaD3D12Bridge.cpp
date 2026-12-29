@@ -109,7 +109,7 @@ struct CudaD3D12Bridge::Impl {
     SharedBuffer fwdCost;                    // packed uint8
     SharedBuffer bwdCost;                    // packed uint8
 
-    // Ping-pong proxy cache metadata for zero-fetch sequential NVOF
+    // Ping-pong proxy cache metadata for zero-fetch sequential NVOF / Laminar
     int currProxyIdx = 0;
     bool prevProxyValid = false;
     double lastProxyTime = 0.0;
@@ -117,6 +117,8 @@ struct CudaD3D12Bridge::Impl {
     InputEncoding lastProxyEncoding = InputEncoding::Automatic;
     float lastProxyPaperWhite = 1.0f, lastProxyRefWhite = 203.0f, lastProxyPeak = 1000.0f;
     bool lastProxyPremult = false;
+    FlowMethod lastProxyFlowMethod = FlowMethod::None;
+    int lastProxyFlowQuality = -1;
 
     ComPtr<ID3D12Fence> d3dFence;
     HANDLE fenceHandle = nullptr;
@@ -280,7 +282,9 @@ struct CudaD3D12Bridge::Impl {
     }
 
     bool canReusePrev(double time, double frameStep, int w, int h,
-                      const Feature18Settings& settings, bool resetHistory) const noexcept {
+                      const Feature18Settings& settings, bool resetHistory,
+                      FlowMethod flowMethod = FlowMethod::Nvidia,
+                      int flowQuality = -1) const noexcept {
         if (resetHistory || !prevProxyValid) return false;
         const auto [tw, th] = computeInferenceExtent(w, h, settings.inferenceScalePercent);
         return lastProxyW == w && lastProxyH == h && lastProxyTW == tw && lastProxyTH == th &&
@@ -289,11 +293,14 @@ struct CudaD3D12Bridge::Impl {
                lastProxyPaperWhite == settings.paperWhiteScale &&
                lastProxyRefWhite == settings.referenceWhiteNits &&
                lastProxyPeak == settings.peakNits &&
-               lastProxyPremult == settings.premultiplied;
+               lastProxyPremult == settings.premultiplied &&
+               lastProxyFlowMethod == flowMethod &&
+               (flowQuality < 0 || lastProxyFlowQuality == flowQuality);
     }
 
     void recordProxyMetadata(double time, int w, int h, int tw, int th,
-                             const Feature18Settings& settings) noexcept {
+                             const Feature18Settings& settings, FlowMethod flowMethod,
+                             int flowQuality) noexcept {
         prevProxyValid = true;
         lastProxyTime = time;
         lastProxyW = w;
@@ -305,6 +312,8 @@ struct CudaD3D12Bridge::Impl {
         lastProxyRefWhite = settings.referenceWhiteNits;
         lastProxyPeak = settings.peakNits;
         lastProxyPremult = settings.premultiplied;
+        lastProxyFlowMethod = flowMethod;
+        lastProxyFlowQuality = flowQuality;
     }
 };
 
@@ -315,9 +324,10 @@ bool CudaD3D12Bridge::isActive() const noexcept { return impl_->active; }
 const std::string& CudaD3D12Bridge::lastError() const noexcept { return impl_->lastError; }
 
 bool CudaD3D12Bridge::canReusePrevProxy(double time, double frameStep, int width, int height,
-                                        const Feature18Settings& settings,
-                                        bool resetHistory) const noexcept {
-    return impl_->canReusePrev(time, frameStep, width, height, settings, resetHistory);
+                                        const Feature18Settings& settings, bool resetHistory,
+                                        FlowMethod flowMethod, int flowQuality) const noexcept {
+    return impl_->canReusePrev(time, frameStep, width, height, settings, resetHistory, flowMethod,
+                               flowQuality);
 }
 
 bool CudaD3D12Bridge::process(Feature18Runtime& runtime, CUstream stream, CUdeviceptr srcPtr,
@@ -381,12 +391,68 @@ bool CudaD3D12Bridge::process(Feature18Runtime& runtime, CUstream stream, CUdevi
     };
 
     // Fast path: full GPU Pass-Suffix Cache hit (paused same-frame parameter tweak)
-    // Skips reference upload, Phase A proxy encoding, Phase B NVOF, and ALL NGX passes!
+    // Skips reference upload, Phase A proxy encoding, Phase B flow, and ALL NGX passes!
     const bool fullCacheHit =
         (cacheKey && cacheKey->valid && runtime.canHitGpuPassCache(*cacheKey, settings, resetHistory));
 
+    const bool useGpuLaminar =
+        (!fullCacheHit && nvofReq && nvofReq->enabled &&
+         (nvofReq->method == FlowMethod::LaminarDis ||
+          nvofReq->method == FlowMethod::LaminarCpmLk));
     const bool useGpuNvof =
-        (!fullCacheHit && nvofReq && nvofReq->enabled && nvofReq->opticalFlow != nullptr);
+        (!fullCacheHit && nvofReq && nvofReq->enabled && nvofReq->method == FlowMethod::Nvidia &&
+         nvofReq->opticalFlow != nullptr);
+
+    if (useGpuLaminar) {
+        const auto [tw, th] = computeInferenceExtent(width, height, settings.inferenceScalePercent);
+        const bool reusePrev = impl_->canReusePrev(nvofReq->time, nvofReq->frameStep, width, height,
+                                                   settings, resetHistory, nvofReq->method,
+                                                   nvofReq->laminarQuality);
+        const bool needUploadRef =
+            nvofReq->hasPrevFrame && !reusePrev && nvofReq->refPtr != 0 &&
+            nvofReq->refRowBytes >= static_cast<int>(rowBytes) && isDevicePointer(nvofReq->refPtr);
+        if (needUploadRef) {
+            if (!impl_->ensureRefBuffer()) return false;
+            if (!copyDev2D(nvofReq->refPtr, static_cast<std::size_t>(nvofReq->refRowBytes),
+                           impl_->refInput.cuPtr, rowBytes)) {
+                return impl_->fail("cuMemcpy2DAsync (ref -> shared refInput for Laminar) failed");
+            }
+        }
+        if (!copyDev2D(srcPtr, static_cast<std::size_t>(srcRowBytes), impl_->input.cuPtr,
+                       rowBytes)) {
+            return impl_->fail("cuMemcpy2DAsync (src -> shared input for Laminar) failed");
+        }
+
+        const std::uint64_t s1 = ++impl_->fenceValue;
+        const std::uint64_t s2 = ++impl_->fenceValue;
+        if (!signalSem(s1)) return impl_->fail("cuSignalExternalSemaphoresAsync (Laminar S1) failed");
+
+        GpuLaminarInput lamIn{};
+        lamIn.enabled = true;
+        lamIn.useCpmLk = (nvofReq->method == FlowMethod::LaminarCpmLk);
+        lamIn.quality = nvofReq->laminarQuality;
+        lamIn.sharedRefInput = needUploadRef ? impl_->refInput.d3d.Get() : nullptr;
+        lamIn.hasPrevFrame = nvofReq->hasPrevFrame;
+        lamIn.reusePrev = reusePrev;
+
+        if (!runtime.processGpuBuffers(impl_->input.d3d.Get(), impl_->output.d3d.Get(), width,
+                                       height, settings, resetHistory, postOptions,
+                                       impl_->d3dFence.Get(), s1, s2, false, nullptr, nullptr,
+                                       timings, nullptr, gpuTemporal, cacheKey, false, &lamIn)) {
+            return impl_->fail("Feature18Runtime::processGpuBuffers (Laminar) failed: " +
+                               runtime.lastError());
+        }
+
+        if (!waitSem(s2)) return impl_->fail("cuWaitExternalSemaphoresAsync (Laminar S2) failed");
+        if (!copyDev2D(impl_->output.cuPtr, rowBytes, dstPtr,
+                       static_cast<std::size_t>(dstRowBytes))) {
+            return impl_->fail("cuMemcpy2DAsync (shared output -> dst for Laminar) failed");
+        }
+
+        impl_->recordProxyMetadata(nvofReq->time, width, height, tw, th, settings, nvofReq->method,
+                                   nvofReq->laminarQuality);
+        return true;
+    }
 
     if (useGpuNvof) {
         const auto [tw, th] = computeInferenceExtent(width, height, settings.inferenceScalePercent);
@@ -394,7 +460,8 @@ bool CudaD3D12Bridge::process(Feature18Runtime& runtime, CUstream stream, CUdevi
             return false;
         }
         const bool reusePrev = impl_->canReusePrev(nvofReq->time, nvofReq->frameStep, width, height,
-                                                   settings, resetHistory);
+                                                   settings, resetHistory, FlowMethod::Nvidia,
+                                                   nvofReq->quality);
         const bool needUploadRef =
             nvofReq->hasPrevFrame && !reusePrev && nvofReq->refPtr != 0 &&
             nvofReq->refRowBytes >= static_cast<int>(rowBytes) && isDevicePointer(nvofReq->refPtr);
@@ -487,7 +554,8 @@ bool CudaD3D12Bridge::process(Feature18Runtime& runtime, CUstream stream, CUdevi
 
         // Advance ping-pong slot so current proxy becomes next frame's previous proxy
         impl_->currProxyIdx = prevIdx;
-        impl_->recordProxyMetadata(nvofReq->time, width, height, tw, th, settings);
+        impl_->recordProxyMetadata(nvofReq->time, width, height, tw, th, settings,
+                                   FlowMethod::Nvidia, nvofReq->quality);
         return true;
     }
 

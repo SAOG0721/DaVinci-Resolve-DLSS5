@@ -13,6 +13,7 @@ FlowSettings activeFlowSettings(FlowSettings s) {
         s.method = FlowMethod::None;
         s.amdQuality = 1;
         s.nvidiaQuality = 3;
+        s.laminarQuality = 2;
     } else {
         s.xChannel = 0;
         s.yChannel = 1;
@@ -21,13 +22,19 @@ FlowSettings activeFlowSettings(FlowSettings s) {
         s.scaleX = s.scaleY = 1;
         if (s.method != FlowMethod::Amd) s.amdQuality = 1;
         if (s.method != FlowMethod::Nvidia) s.nvidiaQuality = 3;
+        if (s.method != FlowMethod::LaminarDis && s.method != FlowMethod::LaminarCpmLk) {
+            s.laminarQuality = 2;
+        } else {
+            s.laminarQuality = std::clamp(s.laminarQuality, 0, 2);
+        }
     }
     return s;
 }
 FlowSettings guidanceDemand(FlowSettings s, bool temporalMotion, FlowMethod fallback) {
     if (!s.external && s.method == FlowMethod::None && temporalMotion) {
-        if (fallback != FlowMethod::Amd && fallback != FlowMethod::Nvidia)
-            throw std::invalid_argument("Temporal motion requires AMDOF or NVOF");
+        if (fallback != FlowMethod::Amd && fallback != FlowMethod::Nvidia &&
+            fallback != FlowMethod::LaminarDis && fallback != FlowMethod::LaminarCpmLk)
+            throw std::invalid_argument("Temporal motion requires AMDOF, NVOF, or Laminar");
         s.method = fallback;
     }
     return activeFlowSettings(s);

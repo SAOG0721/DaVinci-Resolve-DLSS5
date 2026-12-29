@@ -74,9 +74,9 @@ struct TemporalGpu::Impl {
         return !pending || fence->GetCompletedValue() >= pending ||
                FAILED(device->GetDeviceRemovedReason());
     }
-    void init(ID3D12Device* d) {
+    void init(ID3D12Device* d, std::shared_ptr<GpuResourcePool> sharedPool) {
         device = d;
-        pool = poolFor(d);
+        pool = sharedPool ? std::move(sharedPool) : poolFor(d);
         D3D12_COMMAND_QUEUE_DESC desc{};
         desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
         check(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)), "AF queue");
@@ -213,8 +213,9 @@ struct TemporalGpu::Impl {
             lease->submitted(fence.Get(), completion);
     }
 };
-TemporalGpu::TemporalGpu(ID3D12Device* device) : impl_(std::make_shared<Impl>()) {
-    impl_->init(device);
+TemporalGpu::TemporalGpu(ID3D12Device* device, std::shared_ptr<GpuResourcePool> sharedPool)
+    : impl_(std::make_shared<Impl>()) {
+    impl_->init(device, std::move(sharedPool));
 }
 TemporalGpu::~TemporalGpu() {
     // A timeout must not free resources still referenced by a live GPU queue.
@@ -260,12 +261,12 @@ TemporalGpuResult TemporalGpu::process(int w, int h, const Feature18Settings& co
                     rgb[c] = valid ? rgb[c] / alpha : 0;
                     candidate[c] = valid ? candidate[c] / alpha : 0;
                 }
-            auto g = quantizeNeuralProxy(encodeNeuralProxy(rgb, color));
+            auto g = quantizeNeuralProxy(encodeTemporalGuide(rgb, color));
             g[3] = valid ? 255 : 0;
             std::memcpy(guide + i, g.data(), 4);
             float observed = 1;
             if (settings.mode == AntiFlickerMode::FlowPlus) {
-                auto now = encodeNeuralProxy(candidate, color), base = unpackProxy(g);
+                auto now = encodeTemporalGuide(candidate, color), base = unpackProxy(g);
                 float e = std::max({std::abs(now[0] - base[0]), std::abs(now[1] - base[1]),
                                     std::abs(now[2] - base[2])});
                 float v = std::clamp((e - .005f) / .015f, 0.f, 1.f);

@@ -90,6 +90,12 @@ class NeuralGpuPipeline final {
                                     ID3D12Resource* guideOutBuf, int sourceWidth, int sourceHeight,
                                     const Feature18Settings& settings, bool isFlowPlus);
 
+    // Copy/bilinearly upsample a flow Texture2D<float2> (e.g. Laminar R16G16_FLOAT) into
+    // TemporalGpu's SourceExtent RWStructuredBuffer<float2> (top-left row order, source pixels).
+    void recordCopyMotionTexToBuffer(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motionTex,
+                                     ID3D12Resource* fullMotionOutBuf, int flowWidth,
+                                     int flowHeight, int sourceWidth, int sourceHeight);
+
     // Mark transient scratch leases submitted on fence so pool can reclaim safely.
     void markSubmitted(ID3D12Fence* fence, std::uint64_t fenceValue);
 

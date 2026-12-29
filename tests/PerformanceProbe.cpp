@@ -197,6 +197,65 @@ int main(int argc, char** argv) try {
                     print(label.c_str(), warmSum / 3.0);
                 }
 
+                // 4b. Full Zero-Copy GPU CUDA-D3D12 + Project Laminar v0.5.0 + DLSSNR sequential
+                struct LaminarBench {
+                    const char* label;
+                    FlowMethod method;
+                    int quality;
+                    int scale;
+                };
+                const LaminarBench laminarBenches[] = {
+                    {"cuda-d3d12-laminar-dis-fast-75pct", FlowMethod::LaminarDis, 0, 75},
+                    {"cuda-d3d12-laminar-dis-bal-75pct", FlowMethod::LaminarDis, 1, 75},
+                    {"cuda-d3d12-laminar-dis-qual-75pct", FlowMethod::LaminarDis, 2, 75},
+                    {"cuda-d3d12-laminar-dis-qual-100pct", FlowMethod::LaminarDis, 2, 100},
+                    {"cuda-d3d12-laminar-cpmlk-qual-75pct", FlowMethod::LaminarCpmLk, 2, 75},
+                };
+                for (const auto& lb : laminarBenches) {
+                    auto s = freqSettings;
+                    s.inferenceScalePercent = lb.scale;
+                    double warmSum = 0;
+                    for (int iter = 0; iter < 6; ++iter) {
+                        CudaBridgeNvofRequest lamReq{};
+                        lamReq.enabled = true;
+                        lamReq.method = lb.method;
+                        lamReq.laminarQuality = lb.quality;
+                        lamReq.refPtr = (iter == 1) ? dRef : 0;
+                        lamReq.refRowBytes = width * 16;
+                        lamReq.hasPrevFrame = (iter > 0);
+                        lamReq.time = static_cast<double>(iter);
+                        lamReq.frameStep = 1.0;
+                        const double elapsed = measure([&] {
+                            if (!bridge.process(runtime, stream, (iter & 1) ? dSrc : dRef,
+                                                width * 16, dDst, width * 16, width, height, s,
+                                                opts, iter == 0, nullptr, nullptr, nullptr,
+                                                &lamReq))
+                                throw std::runtime_error(bridge.lastError());
+                            cuStreamSynchronize(stream);
+                        });
+                        if (iter >= 3) warmSum += elapsed;
+                    }
+                    print(lb.label, warmSum / 3.0);
+                }
+
+                // 4c. CUDA-D3D12 HDR Scheme B (Rec.2020 PQ, 75% scale)
+                {
+                    auto s = freqSettings;
+                    s.inputEncoding = InputEncoding::Pq;
+                    s.inferenceScalePercent = 75;
+                    double warmSum = 0;
+                    for (int iter = 0; iter < 5; ++iter) {
+                        const double elapsed = measure([&] {
+                            if (!bridge.process(runtime, stream, dSrc, width * 16, dDst, width * 16,
+                                                width, height, s, opts, iter == 0))
+                                throw std::runtime_error(bridge.lastError());
+                            cuStreamSynchronize(stream);
+                        });
+                        if (iter > 1) warmSum += elapsed;
+                    }
+                    print("cuda-d3d12-hdr-pq-75pct", warmSum / 3.0);
+                }
+
                 // 5. Paused same-frame GPU Pass-Suffix Cache hit (Strength tweak on CUDA-D3D12)
                 {
                     auto s = freqSettings;

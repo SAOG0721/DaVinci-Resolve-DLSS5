@@ -6,6 +6,7 @@ import hashlib
 import math
 from pathlib import Path
 import re
+import struct
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--plugin', required=True, type=Path)
@@ -96,8 +97,14 @@ def param_value(h, out):
     typ = D if kind == b'OfxParamTypeDouble' else S if kind == b'OfxParamTypeString' else I
     C.cast(out, C.POINTER(typ))[0] = value
     return 0
-def param_set_string(h, value):
-    values[h] = value
+def param_set_value(h, raw):
+    kind = objects[h]['OfxParamPropType'][0]
+    if kind == b'OfxParamTypeString':
+        values[h] = C.cast(raw, S).value if raw else b''
+    elif kind == b'OfxParamTypeDouble':
+        values[h] = struct.unpack('<d', struct.pack('<Q', raw))[0]
+    else:
+        values[h] = C.c_int(raw & 0xFFFFFFFF).value
     return 0
 suites[b'OfxParameterSuite', 1] = suite('ofxParam', {
     'paramDefine': cb([P, S, S, PP], define_param),
@@ -106,7 +113,7 @@ suites[b'OfxParameterSuite', 1] = suite('ofxParam', {
     'paramGetPropertySet': cb([P, PP], same_handle),
     'paramGetValue': cb([P, P], param_value),
     'paramGetValueAtTime': cb([P, D, P], lambda h, time, out: param_value(h, out)),
-    'paramSetValue': cb([P, S], param_set_string),
+    'paramSetValue': cb([P, C.c_uint64], param_set_value),
 })
 w, h = 192, 128
 source = (C.c_float * (w*h*4))()
@@ -203,11 +210,21 @@ action('OfxImageEffectActionDescribeInContext', effect, describe)
 af = objects[params['nrAntiFlickerMode']]
 assert af['OfxParamPropChoiceOption'] == [b'Off', b'Static', b'Flow', b'Flow+', b'Low Frequency']
 assert af['OfxParamPropDefault'] == [0]
-# v0.5.0 clean UI & Option A compatibility checks
+# v0.5.0 / v0.6.0 clean UI, append-only flow choices & Option A compatibility checks
 assert objects[params['nrColorSpace']]['OfxParamPropChoiceOption'] == [
     b'sRGB', b'Rec.709 (Gamma 2.4)', b'Rec.2020 PQ', b'Rec.2020 HLG', b'Linear Rec.709', b'Linear Rec.2020']
 assert objects[params['nrModelPreset']]['OfxParamPropChoiceOption'] == [
     b'Automatic (DLL Default)', b'HT (Standard)', b'CC Small FP8 (Fast)']
+assert objects[params['nrOpticalFlowMethod']]['OfxParamPropChoiceOption'] == [
+    b'None', b'AMD FidelityFX', b'NVIDIA Optical Flow', b'Laminar DIS++', b'Laminar CPM-LK']
+assert objects[params['nrOpticalFlowMethod']]['OfxParamPropDefault'] == [3]
+assert objects[params['nrTemporalFlowMethod']]['OfxParamPropChoiceOption'] == [
+    b'AMD FidelityFX', b'NVIDIA Optical Flow', b'Laminar DIS++', b'Laminar CPM-LK']
+assert objects[params['nrTemporalFlowMethod']]['OfxParamPropDefault'] == [2]
+assert objects[params['nrLaminarFlowQuality']]['OfxParamPropChoiceOption'] == [
+    b'Fast', b'Balanced', b'Quality']
+assert objects[params['nrLaminarFlowQuality']]['OfxParamPropDefault'] == [2]
+assert 'nrApplyMagpie072Preset' in params
 assert objects[params['nrSkinStructure']]['OfxParamPropDefault'] == [0.0]
 assert objects[params['nrInferenceScale']]['OfxParamPropDefault'] == [100]
 assert objects[params['nrSplitPosition']]['OfxParamPropDefault'] == [0.5]
@@ -220,10 +237,39 @@ def change(name, value):
     props = handle({'OfxPropName': [name.encode()], 'OfxPropType': [b'OfxTypeParameter'],
         'OfxPropChangeReason': [b'OfxChangeUserEdited'], 'OfxPropTime': [0.], 'OfxImageEffectPropRenderScale': [1., 1.]})
     action('OfxActionInstanceChanged', effect, props)
+def get_val(name):
+    h = params[name]
+    return values.get(h, objects[h].get('OfxParamPropDefault', [0])[0])
+# Verify Magpie 0.7.2 Quick Preset PushButton applies all 12 expected settings
+change('nrApplyMagpie072Preset', 0)
+assert get_val('nrModelPreset') == 2
+assert get_val('nrAutoMask') == 1
+assert get_val('nrUiCorrection') == 1
+assert abs(get_val('nrSkinStructure') - 0.25) < 1e-6
+assert abs(get_val('nrLowFrequency') - 1.25) < 1e-6
+assert abs(get_val('nrChromaProtection') - 0.5) < 1e-6
+assert abs(get_val('nrDarkProtection') - 0.75) < 1e-6
+assert abs(get_val('nrHighlightProtection') - 1.0) < 1e-6
+assert abs(get_val('nrCompression') - 0.1) < 1e-6
+assert get_val('nrOpticalFlowMethod') == 3
+assert get_val('nrLaminarFlowQuality') == 2
+assert get_val('nrAntiFlickerMode') == 2
+assert objects[params['nrLaminarFlowQuality']]['OfxParamPropSecret'] == [0]
+# Restore neutral values for remaining tests
+for k, v in (('nrModelPreset', 0), ('nrAutoMask', 0), ('nrUiCorrection', 0),
+             ('nrSkinStructure', 0.0), ('nrLowFrequency', 1.0), ('nrChromaProtection', 0.0),
+             ('nrDarkProtection', 0.0), ('nrHighlightProtection', 0.0), ('nrCompression', 0.0),
+             ('nrAntiFlickerMode', 0)):
+    change(k, v)
 change('nrOpticalFlowMethod', 0)
 change('nrAntiFlickerMode', 2)
 assert objects[params['nrTemporalFlowMethod']]['OfxParamPropSecret'] == [0]
+assert objects[params['nrLaminarFlowQuality']]['OfxParamPropSecret'] == [0]
+change('nrTemporalFlowMethod', 1)
 assert objects[params['nrNvidiaFlowQuality']]['OfxParamPropSecret'] == [0]
+assert objects[params['nrLaminarFlowQuality']]['OfxParamPropSecret'] == [1]
+change('nrTemporalFlowMethod', 2)
+assert objects[params['nrLaminarFlowQuality']]['OfxParamPropSecret'] == [0]
 def needed(time):
     out = handle()
     action('OfxImageEffectActionGetFramesNeeded', effect, handle({'OfxPropTime': [time]}), out)
@@ -348,7 +394,7 @@ ie_cls = type('ofxImageEffectSuitePatch', (C.Structure,), {'_fields_': [(f, P) f
 ie_struct = ie_cls.from_address(ie_suite_ptr)
 ie_struct.clipGetImage = cb([P, D, P, PP], cuda_image)
 
-for flow_method in (2, 0):  # 2 = GPU-native NVOF, 0 = Zero-copy CudaD3D12Bridge
+for flow_method in (3, 4, 2, 0):  # 3 = Laminar DIS++, 4 = Laminar CPM-LK, 2 = NVOF, 0 = None
     change('nrOpticalFlowMethod', flow_method)
     for t_offset in (0., 1.):  # Two sequential frames to exercise prevProxy reuse
         cuda_props = handle({'OfxPropTime': [50. + flow_method * 10. + t_offset],
@@ -363,12 +409,10 @@ for flow_method in (2, 0):  # 2 = GPU-native NVOF, 0 = Zero-copy CudaD3D12Bridge
         assert all(math.isfinite(v) for v in cuda_out), f'CUDA flow={flow_method} non-finite output'
         assert list(cuda_out)[3::4] == list(source)[3::4], f'CUDA flow={flow_method} alpha modified'
 
-# Exercise CUDA=1 + GPU-native NVOF + GPU-native Anti-flicker (Flow+)
-change('nrOpticalFlowMethod', 2)
-change('nrAntiFlickerMode', 3)  # Flow+
-change('nrAntiFlickerStrength', 0.8)
-for t_af in (90., 91.):
-    cuda_props = handle({'OfxPropTime': [t_af], 'OfxImageEffectPropRenderWindow': [0, 0, w, h],
+# Exercise CUDA=1 + GPU-native Flow (both Laminar DIS++ and NVIDIA) + GPU Anti-flicker (Flow+)
+# including repeated-frame determinism (no double EMA accumulation) and paused detail tweak!
+def render_cuda(time_val):
+    cuda_props = handle({'OfxPropTime': [time_val], 'OfxImageEffectPropRenderWindow': [0, 0, w, h],
         'OfxImageEffectPropRenderScale': [1., 1.], 'OfxImageEffectPropFieldToRender': [b'OfxFieldNone'],
         'OfxImageEffectPropInteractiveRenderStatus': [0], 'OfxImageEffectPropSequentialRenderStatus': [1],
         'OfxImageEffectPropCudaEnabled': [1], 'OfxImageEffectPropCudaStream': [cu_stream.value]})
@@ -376,8 +420,24 @@ for t_af in (90., 91.):
     assert nvcuda.cuStreamSynchronize(cu_stream) == 0
     cuda_out = (C.c_float * (w * h * 4))()
     assert nvcuda.cuMemcpyDtoH_v2(C.byref(cuda_out), d_dst, C.c_size_t(nbytes)) == 0
-    assert all(math.isfinite(v) for v in cuda_out), 'CUDA NVOF + Flow+ non-finite output'
-    assert list(cuda_out)[3::4] == list(source)[3::4], 'CUDA NVOF + Flow+ alpha modified'
+    out_list = list(cuda_out)
+    assert all(math.isfinite(v) for v in out_list), f'CUDA AF time={time_val} non-finite output'
+    assert out_list[3::4] == list(source)[3::4], f'CUDA AF time={time_val} alpha modified'
+    return out_list
+
+for flow_idx, base_t in ((3, 90.), (2, 110.)):  # 3 = Laminar DIS++, 2 = NVIDIA
+    change('nrOpticalFlowMethod', flow_idx)
+    change('nrAntiFlickerMode', 3)  # Flow+
+    change('nrAntiFlickerStrength', 0.8)
+    change('nrResidualStrength', 1.0)
+    render_cuda(base_t)
+    second_cuda = render_cuda(base_t + 1.)
+    repeat_cuda = render_cuda(base_t + 1.)
+    assert repeat_cuda == second_cuda, f'CUDA flow={flow_idx} Flow+ repeated render changed output'
+    change('nrResidualStrength', 0.5)
+    tweaked_cuda = render_cuda(base_t + 1.)
+    assert tweaked_cuda != second_cuda, f'CUDA flow={flow_idx} Flow+ paused detail edit had no effect'
+    change('nrResidualStrength', 1.0)
 change('nrAntiFlickerMode', 0)
 
 cuda_mode[0] = False

@@ -1,75 +1,89 @@
-# Resolve DLSS5 Neural Filter v0.5.0
+# Resolve DLSS5 Neural Filter v0.6.0
 
 ## 中文
 
-本版是一次架构级重制：全面同步 **Magpie Experimental 0.6.14** 算法与 **DLSSNR `310.9.16.0`** 运行库，重构 DaVinci Resolve 参数面板并新增 Viewer 可拖拽分屏，将整个渲染、光流与抗闪烁管线彻底升级为 **CUDA ↔ D3D12 全 GPU 零拷贝**，并推出双击一键安装/卸载工具链。
+本版全面同步 **Magpie Experimental v0.7.2** 画质与计算着色器优化，并将 **[Project Laminar](https://github.com/SAOG0721/Laminar) v0.5.0**（`Laminar DIS++` 与 `Laminar CPM-LK`）稠密光流引擎直接静态编译内置到 `ResolveDlss5.ofx` 中，带来更快、更稳的全 GPU 零拷贝光流引导、全新的 **HDR Scheme B** 色彩管线，以及一键推荐预设与抗闪烁缓存协同。
 
 ### 核心更新
 
-- **全 GPU 零拷贝管线（预览与导出最高提速 20×）**：
-  - 将 Host↔Proxy 编解码、Lanczos2 降采样、Oklab/频域/保护、Catmull-Rom 残差升采样、合成与对比视图全部迁移至 D3D12 Compute 着色器（`NeuralShaders.hlsl`）。
-  - 新增 `CUDA ↔ D3D12` 共享显存与信号量零拷贝桥接（LUID 校验、全程异步无 `cuCtxSynchronize()`），并将 **NVIDIA Optical Flow**（GPU 原生异步 `nvOFSetIOCudaStreams` + GPU 稠密化 + 连续帧 ping-pong 代理复用）与 **Anti-flicker**（GPU 原生 `TemporalGpu::recordGpu`）全部并入零拷贝闭环。
-  - 新增 **GPU Pass-Suffix 缓存**：暂停调节强度、色彩、保护、分屏或混合比例时直接跳过编码、NVOF 与全部 NGX 推理。
-  - 修复 Resolve 编辑页拖出特效时的 CUDA 指针崩溃与实例销毁时 `nvcuda.dll` 上下文卸载崩溃；将默认 NVOF 质量对齐 Magpie 0.6.14 设为 `Balanced (4/MEDIUM)`。
+- **静态内置 Project Laminar v0.5.0 光流（`Laminar DIS++` 新默认 / `Laminar CPM-LK`）**：
+  - 19 个 SM 5.0（`cs_5_0`）计算着色器直接编译进 `ResolveDlss5.ofx` 本体，**除 `nvngx_dlssnr.dll`（`310.9.16.0`）外无需任何额外 DLL**，亦不依赖 NVIDIA OFA 硬件单元或 `nvofapi64.dll`。
+  - 通过 **D3D11 ↔ D3D12 NT-Handle 与共享 Fence 全 GPU 零拷贝互操作**直出 `R16G16_FLOAT` 像素级运动矢量（同时加速 CUDA 零拷贝与 CPU 回退路径，连续帧单次执行无需重复拉取参考帧），内置 **1 帧瞬时切镜检测（1-Frame SCD）**、**1D 周期性结构防碎裂**与**静态字幕/HUD 零漂移锁定**，提供 `Fast / Balanced / Quality`（默认 `Quality`）三档质量。
+  - **100% 旧工程向后兼容**：新增光流选项以末尾追加方式加入 `Flow Method`（索引 `3`、`4`）与 `AF Flow Provider`（索引 `2`、`3`），已保存的 **v0.3–v0.5** DaVinci Resolve 工程与 Fusion `.setting` 合成保持原有选项索引不变。
+- **Magpie 0.7.2 HDR Scheme B 色彩管线重制**：
+  - 以 **Log-sRGB 代理编码 + 参考白归一化线性空间 Oklab 残差与频域分离 + `<100%` Catmull-Rom 高光邻域防振铃夹紧 + 100% 比例直接线性回填 + 白点归一化时域引导 `w/(1+|w|)`** 替代旧版 `asinh` HDR 曲线，消除 HDR 高光色带、偏色及 8-bit 时域引导高光裁切，同时完整保留广色域与负值信号。
+- **计算着色器与零拷贝管线深度提速**：
+  - 修复仅调节 `Overall Strength` 时误入完整 Oklab 幂运算的“15-pow 陷阱”，`MapLab` 色域二分由 `24` 次精简至 `12` 次，`PrepareResidual` 与 `TemporalShader` 引入 `10×10` `groupshared` LDS 分块共享内存（含时域中心像素早退），新增 100% 比例单通直出合成快路径，并让 `TemporalGpu` 共享主 `GpuResourcePool`。
+- **交互体验与一致性修复**：
+  - `Color & Tone` 分组新增 **`Apply Magpie 0.7.2 Preset`** 一键推荐预设按钮（默认滑块仍保持中性值以兼容既有工程）。
+  - **GPU Pass-Suffix Cache 现已支持与 GPU 抗闪烁同时生效**；修复调节细节/保护/HDR 滑块时未同步重置 GPU `TemporalGpu` 历史的问题，以及 CPU/GPU NVOF `Performance` 档单向一致性差异。
 
-  | `2160×2880` 竖屏 4K 实测（RTX 5070 Ti） | 优化前（Resolve 实测） | v0.5.0 GPU 零拷贝 | 提速 |
-  | :--- | :---: | :---: | :---: |
-  | **NVOF Balanced + DLSSNR @ 75%**（连续播放/导出） | ~211 ms（4.7 FPS） | **10.27 ms（~97 FPS）** | **~20.5×** |
-  | **NVOF Balanced + DLSSNR @ 100%**（全分辨率） | >240 ms | **14.99 ms（~67 FPS）** | **~16×** |
-  | **Flow=None + DLSSNR @ 75%** | — | **5.75 ms（~174 FPS）** | — |
-  | **暂停同帧调参（GPU Pass-Suffix 缓存命中）** | ~65.7 ms（15 FPS） | **1.48 ms（~675 FPS）** | **~44×** |
+### RTX 5070 Ti 独立 GPU 管线探针基准（`2160×2880`）
 
-- **同步 Magpie Experimental 0.6.14 & DLSSNR `310.9.16.0`**：
-  - 内置 `310.9.16.0` 社区兼容运行库（与 Magpie 0.6.14 同源，支持 RTX 40/50 及自定义替换 RTX 50 原版），并在 `Runtime Status` 显示实际运行库版本与后端状态。
-  - 新增全局 `Model Preset`（`Automatic / HT / CC Small FP8`）、`Midtone` 中间调、`Chroma Protection` 全域色度保护、先频域后 Oklab 的残差顺序、8 种残差诊断视图（开启时自动旁路抗闪烁）、`Flow+` 反向平滑支撑重置、`Inference Scale (%)`（25–100%）手动推理缩放、双向 NVOF + 硬件 Cost 置信度过滤及有界 D3D12 Fence 超时保护。
-- **DaVinci Resolve 滤镜界面重构 & 交互式分屏**：
-  - 重构为 **顶部 4 项快速栏**（`Input Encoding`、`Model Preset`、`Overall Strength`、`Output Mix`）+ **6 个清晰分组**（`Color & Tone`、`Protection & Frequency`、`Neural Passes & Scale`、条件显示 `HDR Reference`、合并 `Motion & Anti-flicker`、`Compare & Diagnostics`）。
-  - 去除重复 sRGB 选项与冗余 `Advanced` 勾选，统一 Pass 1–3 参数顺序（`Skin Structure` 默认 `0.00`），Edit/Color 页自动隐藏 Fusion 专属外部运动参数，并静默保留 v0.3/v0.4 旧工程兼容字段。
-  - 新增 `OFX::OverlayInteract` 交互式 Viewer 分屏拖拽线（启用 `Split View` 时可直接在监视器拖动）。
-- **全新一键安装 / 卸载与双模式说明**：
-  - 分发包内置 **`Install.cmd`** 与 **`Uninstall.cmd`**（自动检测 Resolve 进程、自动弹窗 UAC 提权、覆盖前自动备份并生成 `receipt.json` 回退收据，支持拖拽自定义 `nvngx_dlssnr.dll` 到 `Install.cmd` 安装），同时保留直接复制 `ResolveDlss5.ofx.bundle` 手动安装方式。
+> 说明：以下为独立 GPU 管线诊断探针（`ResolveDlss5PerformanceProbe.exe 2160 2880 --gpu`）在 **RTX 5070 Ti** 上的实测吞吐，反映插件纯 GPU 零拷贝管线耗时（区别于 DaVinci Resolve 宿主解码与时间线调度下的实时回放帧率）。
+
+| 场景（`2160×2880`，`75%` = `1620×2160`） | v0.5.0 基准 | v0.6.0 实测 | 吞吐 (FPS) |
+| :--- | :---: | :---: | :---: |
+| **`Laminar DIS++ Fast` + DLSSNR @ 75%** | — | **5.99 ms** | **167.0 FPS** |
+| **`Laminar DIS++ Balanced` + DLSSNR @ 75%** | — | **6.31 ms** | **158.5 FPS** |
+| **`Laminar DIS++ Quality` + DLSSNR @ 75%（新默认）** | *10.27 ms（旧默认 NVOF Bal）* | **6.97 ms** | **143.5 FPS** |
+| **`Laminar CPM-LK Quality` + DLSSNR @ 75%** | — | **7.35 ms** | **136.1 FPS** |
+| **`NVOF Balanced` + DLSSNR @ 75%** | 10.27 ms | **8.35 ms** | **119.8 FPS** |
+| **`Laminar DIS++ Quality` + DLSSNR @ 100%**（全分辨率） | *14.99 ms（旧默认 NVOF Bal）* | **10.09 ms** | **99.2 FPS** |
+| **`NVOF Balanced` + DLSSNR @ 100%**（全分辨率） | 14.99 ms | **13.25 ms** | **75.5 FPS** |
+| **HDR PQ（Scheme B，Flow=None）@ 75%** | — | **5.33 ms** | **187.8 FPS** |
+| **SDR Frequency Split（Flow=None）@ 75% / 100%** | 5.75 ms / — | **5.23 / 7.47 ms** | **191.0 / 133.9 FPS** |
+| **暂停同帧调参（GPU Pass-Suffix 缓存命中 @ 75%）** | 1.48 ms | **1.16 ms** | **859.5 FPS** |
 
 ### 下载与安装
 
-下载 **`ResolveDLSS5-0.5.0-win64.zip`**，完整解压并关闭 DaVinci Resolve 后：
+下载 **`ResolveDLSS5-0.6.0-win64.zip`**，完整解压并关闭 DaVinci Resolve 后：
 - **推荐**：直接双击运行 **`Install.cmd`**（卸载双击 **`Uninstall.cmd`**）。
 - **手动**：将 `ResolveDlss5.ofx.bundle` 整个目录复制到 `C:\Program Files\Common Files\OFX\Plugins\`。
 
-> 本项目源码自 v0.5.0 起对齐 Magpie Experimental 调整为 **GNU GPL v3（GPL-3.0-only）** 开源协议，第三方组件许可随包附带。
+> 插件源码基于 **GNU GPL v3（GPL-3.0-only）** 发布；静态内置的 Project Laminar v0.5.0（`MPL-2.0`）依 MPL-2.0 §3.3 合并在 GPL-3.0-only 下分发，全部第三方许可文本随包附带于 `Contents/licenses/`。
 
 ---
 
 ## English
 
-This release is a major overhaul bringing **Magpie Experimental 0.6.14** parity, **DLSSNR `310.9.16.0`**, a redesigned DaVinci Resolve Inspector with an interactive Split View overlay, a **full zero-copy CUDA ↔ D3D12 GPU pipeline** (including GPU-native NVOF and GPU anti-flicker), and a one-click installer/uninstaller.
+**v0.6.0** syncs **Magpie Experimental v0.7.2**'s **HDR Scheme B** pipeline and compute-shader optimizations while statically integrating **[Project Laminar](https://github.com/SAOG0721/Laminar) v0.5.0** (`Laminar DIS++` & `Laminar CPM-LK`) dense optical flow directly into `ResolveDlss5.ofx`.
 
 ### Highlights
 
-- **Full GPU Zero-Copy Pipeline (up to 20× faster playback & export)**:
-  - Moves host-to-proxy encoding, Lanczos2 downsampling, Oklab/frequency/protection controls, Catmull-Rom residual upsampling, compositing, and output views onto unified D3D12 Compute shaders (`NeuralShaders.hlsl`).
-  - Bridges Resolve's CUDA memory directly to D3D12 via shared external memory/semaphores (LUID verified, zero `cuCtxSynchronize()`), executing **GPU-native async NVOF** (`nvOFSetIOCudaStreams` + GPU densification + sequential ping-pong proxy reuse) and **GPU-native Anti-flicker** (`TemporalGpu::recordGpu`) with zero CPU pixel copies.
-  - Adds **GPU Pass-Suffix Caching** so paused tweaks to Strength, Color, Protection, Mix, or Split View skip proxy encoding, NVOF, and all NGX passes (`~1.48 ms` at `2160×2880`).
-  - Fixes a CUDA device-pointer crash when dragging the effect onto clips in Resolve Edit and an `nvcuda.dll` teardown crash on non-CUDA UI threads; aligns default NVOF quality to `Balanced (4/MEDIUM)`.
+- **Built-in Project Laminar v0.5.0 Optical Flow (`Laminar DIS++` Default & `Laminar CPM-LK`)**:
+  - Compiles all 19 SM 5.0 (`cs_5_0`) compute shaders directly into `ResolveDlss5.ofx` — **no extra DLL is required beyond `nvngx_dlssnr.dll` (`310.9.16.0`)**, with zero NVOF hardware or `nvofapi64.dll` dependency.
+  - Runs via **zero-copy D3D11 ↔ D3D12 NT-handle & shared-fence interop** (accelerating both CUDA zero-copy and CPU fallback paths with single-pass sequential frame reuse), featuring `Fast / Balanced / Quality` (`Quality` default), **1-frame instantaneous Scene Cut Detection (SCD)**, **1D periodic anti-shattering**, and **static HUD/title zero-drift lock**.
+  - **Seamless v0.3–v0.5 Project Compatibility**: Appends Laminar options at indices `3` and `4` on `Flow Method` (and `2`, `3` on `AF Flow Provider`) so existing saved Resolve timelines and Fusion `.setting` files keep their exact choice indices.
+- **Magpie 0.7.2 HDR Scheme B Overhaul**:
+  - Replaces the v0.5.0 `asinh` HDR curve with **Log-sRGB proxy encoding + white-normalized linear Oklab residual & frequency split + `<100%` Catmull-Rom HDR min/max anti-ringing + 100% direct linear backfill + white-normalized temporal guide `w/(1+|w|)`**, eliminating highlight banding/hue shifts and 8-bit guide clipping while preserving wide-gamut values.
+- **Shader & Pipeline Speedups**:
+  - Fixes the "15-pow trap" (bypassing Oklab round-trips when only `Overall Strength` is adjusted), reduces `MapLab` gamut bisection from `24 → 12` iterations, adds `10×10` `groupshared` LDS tiling in `PrepareResidual` and `TemporalShader` (with center-pixel early reject), adds a 100%-scale single-pass direct composite fast path, and shares `Feature18Runtime`'s `GpuResourcePool` with `TemporalGpu`.
+- **UI Preset, AF Pass-Cache & Consistency Fixes**:
+  - Adds **`Apply Magpie 0.7.2 Preset`** under `Color & Tone` (keeping individual slider defaults neutral for saved-project compatibility).
+  - Enables **GPU Pass-Suffix Cache** hits when GPU Anti-flicker is active, fixes detail/protection/HDR slider edits not invalidating GPU `TemporalGpu` history, and aligns CPU/GPU NVOF `Performance` unidirectional behavior.
 
-  | `2160×2880` Benchmark (RTX 5070 Ti) | Before (Resolve log) | v0.5.0 GPU Zero-Copy | Speedup |
-  | :--- | :---: | :---: | :---: |
-  | **NVOF Balanced + DLSSNR @ 75%** (sequential) | ~211 ms (4.7 FPS) | **10.27 ms (~97 FPS)** | **~20.5×** |
-  | **NVOF Balanced + DLSSNR @ 100%** (full-res) | >240 ms | **14.99 ms (~67 FPS)** | **~16×** |
-  | **Flow=None + DLSSNR @ 75%** | — | **5.75 ms (~174 FPS)** | — |
-  | **Paused same-frame tweak (GPU pass cache hit)** | ~65.7 ms (15 FPS) | **1.48 ms (~675 FPS)** | **~44×** |
+### Standalone RTX 5070 Ti GPU Probe Benchmarks (`2160×2880`)
 
-- **Magpie Experimental 0.6.14 Parity & DLSSNR `310.9.16.0`**:
-  - Bundles the `310.9.16.0` community runtime (same build as Magpie 0.6.14; also supports swapping in the NVIDIA original RTX 50 build) and displays the active DLL version and backend in `Runtime Status`.
-  - Adds global `Model Preset` (`Automatic / HT / CC Small FP8`), `Midtone`, `Chroma Protection`, frequency-before-Oklab ordering, 8 residual diagnostic views (auto-bypassing anti-flicker), Flow+ smooth support reset, manual `Inference Scale (%)` (25–100%), bidirectional NVOF with hardware cost confidence, and bounded D3D12 fence waits.
-- **Redesigned Inspector & Interactive Split Overlay**:
-  - Reorganized into a 4-control top quick bar + 6 focused groups with conditional `HDR Reference`, hidden Fusion-only `External MV` on Edit/Color pages, unified Pass 1–3 layout (`Skin Structure` defaulting to `0.00`), hidden v0.3/v0.4 project-compatibility parameters, and a draggable `Split View` wipe bar in the Resolve Viewer.
-- **One-Click Installer / Uninstaller**:
-  - Bundles **`Install.cmd`** and **`Uninstall.cmd`** (checks Resolve process, auto-elevates via UAC, backs up previous bundles with a `receipt.json`, supports dragging a custom `nvngx_dlssnr.dll` onto `Install.cmd`), while preserving direct manual copying of `ResolveDlss5.ofx.bundle`.
+> Note: Measured via the standalone GPU pipeline probe (`ResolveDlss5PerformanceProbe.exe 2160 2880 --gpu`) on an **RTX 5070 Ti** (standalone GPU zero-copy pipeline throughput, distinct from live DaVinci Resolve host playback/Deliver frame rates).
+
+| Scenario (`2160×2880`, `75%` = `1620×2160`) | v0.5.0 Baseline | v0.6.0 Probe | Throughput (FPS) |
+| :--- | :---: | :---: | :---: |
+| **`Laminar DIS++ Fast` + DLSSNR @ 75%** | — | **5.99 ms** | **167.0 FPS** |
+| **`Laminar DIS++ Balanced` + DLSSNR @ 75%** | — | **6.31 ms** | **158.5 FPS** |
+| **`Laminar DIS++ Quality` + DLSSNR @ 75% (New Default)** | *10.27 ms (old default NVOF Bal)* | **6.97 ms** | **143.5 FPS** |
+| **`Laminar CPM-LK Quality` + DLSSNR @ 75%** | — | **7.35 ms** | **136.1 FPS** |
+| **`NVOF Balanced` + DLSSNR @ 75%** | 10.27 ms | **8.35 ms** | **119.8 FPS** |
+| **`Laminar DIS++ Quality` + DLSSNR @ 100%** (full-res) | *14.99 ms (old default NVOF Bal)* | **10.09 ms** | **99.2 FPS** |
+| **`NVOF Balanced` + DLSSNR @ 100%** (full-res) | 14.99 ms | **13.25 ms** | **75.5 FPS** |
+| **HDR PQ (Scheme B, Flow=None) @ 75%** | — | **5.33 ms** | **187.8 FPS** |
+| **SDR Frequency Split (Flow=None) @ 75% / 100%** | 5.75 ms / — | **5.23 / 7.47 ms** | **191.0 / 133.9 FPS** |
+| **Paused Tweak (GPU Pass-Suffix Cache Hit @ 75%)** | 1.48 ms | **1.16 ms** | **859.5 FPS** |
 
 ### Download & Install
 
-Download **`ResolveDLSS5-0.5.0-win64.zip`**, extract completely, and close DaVinci Resolve:
+Download **`ResolveDLSS5-0.6.0-win64.zip`**, extract completely, and close DaVinci Resolve:
 - **Recommended**: Double-click **`Install.cmd`** (double-click **`Uninstall.cmd`** to remove).
 - **Manual**: Copy `ResolveDlss5.ofx.bundle` into `C:\Program Files\Common Files\OFX\Plugins\`.
 
-> Starting with v0.5.0, plugin source is licensed under **GNU GPL v3 (GPL-3.0-only)** to align with Magpie Experimental. Third-party licenses are bundled inside the package.
+> Plugin source is licensed under **GNU GPL v3 (GPL-3.0-only)**, with statically compiled Project Laminar v0.5.0 (`MPL-2.0`) combined under GPL-3.0-only pursuant to MPL-2.0 §3.3. All third-party license texts are bundled under `Contents/licenses/`.

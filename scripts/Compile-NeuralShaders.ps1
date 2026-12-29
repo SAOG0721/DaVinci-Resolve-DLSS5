@@ -18,7 +18,8 @@ $entries = @(
     'HashBufferReduce',
     'PackProxyToLinearRgba8',
     'DensifyNvofToMotion',
-    'PrepareTemporalInput'
+    'PrepareTemporalInput',
+    'CopyMotionTexToBuffer'
 )
 
 foreach ($entry in $entries) {

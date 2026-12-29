@@ -31,7 +31,7 @@ Rgb delta(std::span<const float> a, std::span<const float> b, std::size_t i) noe
 Rgb proxy(Rgb value, float alpha, const Feature18Settings& s) noexcept {
     if (s.premultiplied)
         for (auto& v : value) v = std::isfinite(alpha) && alpha > 1e-6f ? v / alpha : 0;
-    return encodeNeuralProxy(value, s);
+    return encodeTemporalGuide(value, s);
 }
 bool sameGeometry(const TemporalFrameContext& a, const TemporalFrameContext& b) noexcept {
     return a.width == b.width && a.height == b.height && a.originX == b.originX &&

@@ -12,13 +12,13 @@ struct CUctx_st;
 struct CUstream_st;
 
 namespace resolve_dlss5 {
-enum class FlowMethod { None, Amd, Nvidia };
+enum class FlowMethod { None = 0, Amd = 1, Nvidia = 2, LaminarDis = 3, LaminarCpmLk = 4 };
 enum class FlowUnits { Pixels, Normalized };
 // External input is already current-to-previous. A previous-to-current field
 // requires spatial inversion; negating it is not a valid conversion.
 struct FlowSettings {
     FlowMethod method = FlowMethod::None;
-    int amdQuality = 1, nvidiaQuality = 2;
+    int amdQuality = 1, nvidiaQuality = 2, laminarQuality = 2;
     bool external = false;
     int xChannel = 0, yChannel = 1;
     FlowUnits units = FlowUnits::Pixels;

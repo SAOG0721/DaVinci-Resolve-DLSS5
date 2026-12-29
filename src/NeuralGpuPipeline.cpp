@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -12,6 +13,7 @@
 #include "GpuResourcePool.h"
 #include "Neural_ApplyOutputView.h"
 #include "Neural_CompositeToHostVertical.h"
+#include "Neural_CopyMotionTexToBuffer.h"
 #include "Neural_DensifyNvofToMotion.h"
 #include "Neural_DownsampleColorHorizontal.h"
 #include "Neural_DownsampleColorVertical.h"
@@ -27,10 +29,24 @@ namespace resolve_dlss5 {
 namespace {
 using Microsoft::WRL::ComPtr;
 
+constexpr std::uint32_t kNeuralFlagAddDeltaMode = 1u << 0;
+constexpr std::uint32_t kNeuralFlagIsFlowPlus = 1u << 1;
+constexpr std::uint32_t kNeuralFlagDirectComposite = 1u << 2;
+constexpr std::uint32_t kNeuralFlagHdrProxyResidual = 1u << 3;
+constexpr std::uint32_t kNeuralFlagNvofBidir = 1u << 4;
+constexpr std::uint32_t kNeuralFlagNvofHasCost = 1u << 5;
+constexpr std::uint32_t kNeuralFlagNvofWriteFull = 1u << 6;
+constexpr std::uint32_t kNeuralFlagNvofFullOnly = 1u << 7;
+
 void checkHr(HRESULT hr, const char* op) {
     if (FAILED(hr)) {
         throw std::runtime_error(std::string(op) + " failed (HRESULT " + std::to_string(hr) + ")");
     }
+}
+
+bool isHdrEncoding(InputEncoding e) noexcept {
+    return e == InputEncoding::LinearScRgb || e == InputEncoding::Pq || e == InputEncoding::Hlg ||
+           e == InputEncoding::LinearRec2020;
 }
 
 struct alignas(16) NeuralConstants {
@@ -72,14 +88,19 @@ struct alignas(16) NeuralConstants {
     float splitPosition = 0.5f;
     std::uint32_t hasConfidence = 0;
     std::uint32_t hasMotion = 0;
-    std::uint32_t padding0 = 0;
+    std::uint32_t flags = 0;
+
+    float hdrPeakScale = 1.0f;
+    float hdrLogPeakDenom = 0.69314718f;
+    float hdrInvLogPeakDenom = 1.44269504f;
+    float hdrHiEnd = 1.05f;
 };
-static_assert(sizeof(NeuralConstants) == 128);
-static_assert(sizeof(NeuralConstants) % 4 == 0);
+static_assert(sizeof(NeuralConstants) == 144);
+static_assert(sizeof(NeuralConstants) % 16 == 0);
 
 NeuralConstants buildConstants(int sw, int sh, int tw, int th, const Feature18Settings& s,
                                const NeuralPostOptions& o, bool hasMotion = false,
-                               bool hasConfidence = false) noexcept {
+                               bool hasConfidence = false, std::uint32_t flags = 0) noexcept {
     NeuralConstants c{};
     c.sourceWidth = static_cast<std::uint32_t>(sw);
     c.sourceHeight = static_cast<std::uint32_t>(sh);
@@ -112,6 +133,16 @@ NeuralConstants buildConstants(int sw, int sh, int tw, int th, const Feature18Se
     c.splitPosition = std::clamp(o.splitPosition, 0.0f, 1.0f);
     c.hasConfidence = hasConfidence ? 1u : 0u;
     c.hasMotion = hasMotion ? 1u : 0u;
+    c.flags = flags;
+
+    const float refWhite = std::max(s.referenceWhiteNits, 1.0f);
+    const float peakScale = std::clamp((s.peakNits / refWhite) * s.paperWhiteScale, 1.0f, 125.0f);
+    constexpr float shoulder = 1.0f;
+    const float logDenom = std::log(1.0f + peakScale / shoulder);
+    c.hdrPeakScale = peakScale;
+    c.hdrLogPeakDenom = logDenom;
+    c.hdrInvLogPeakDenom = logDenom > 0.0f ? (1.0f / logDenom) : 0.0f;
+    c.hdrHiEnd = std::max(1.05f, std::cbrt(peakScale));
     return c;
 }
 
@@ -183,13 +214,17 @@ struct NeuralGpuPipeline::Impl {
     ComPtr<ID3D12PipelineState> psoPackProxy;
     ComPtr<ID3D12PipelineState> psoDensifyNvof;
     ComPtr<ID3D12PipelineState> psoPrepareTemporal;
+    ComPtr<ID3D12PipelineState> psoCopyMotion;
 
     // Scratch textures for downsample / residual / upsample
-    int scratchSW = 0, scratchSH = 0, scratchTW = 0, scratchTH = 0;
+    int dsSW = 0, dsTH = 0;
+    int resSW = 0, resSH = 0, resTW = 0, resTH = 0;
+    bool resNeedsHoriz = false;
     GpuResourcePool::Lease dsIntermediate;     // SourceExtent.x x TargetExtent.y FP16
     GpuResourcePool::Lease controlledResidual; // TargetExtent FP16
     GpuResourcePool::Lease horizResidual;      // SourceExtent.x x TargetExtent.y FP16
-    GpuResourcePool::Lease dummyBuffer;        // 16-byte fallback SRV/UAV
+    GpuResourcePool::Lease dummyBuffer;        // 64-byte fallback SRV/UAV
+    GpuResourcePool::Lease dummyTex;           // 1x1 FP16 fallback RWTexture2D UAV
     GpuResourcePool::Lease zeroHashUpload;     // 32-byte zero buffer for clearing HashOut
 
     void init(ID3D12Device* dev, std::shared_ptr<GpuResourcePool> resourcePool) {
@@ -203,8 +238,8 @@ struct NeuralGpuPipeline::Impl {
         heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         checkHr(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap)), "Neural descriptor heap");
 
-        // Root signature:
-        // [0] 32-bit constants (32 dwords = 128 bytes) at b0
+        // Root signature (38 DWORDs <= 64 DWORD limit):
+        // [0] 32-bit constants (36 dwords = 144 bytes) at b0
         // [1] SRV table: t0..t3 (4 descriptors)
         // [2] UAV table: u0..u1 (2 descriptors)
         D3D12_DESCRIPTOR_RANGE srvRange{};
@@ -261,9 +296,13 @@ struct NeuralGpuPipeline::Impl {
         makePso(kNeural_PackProxyToLinearRgba8_Bytecode, sizeof(kNeural_PackProxyToLinearRgba8_Bytecode), psoPackProxy);
         makePso(kNeural_DensifyNvofToMotion_Bytecode, sizeof(kNeural_DensifyNvofToMotion_Bytecode), psoDensifyNvof);
         makePso(kNeural_PrepareTemporalInput_Bytecode, sizeof(kNeural_PrepareTemporalInput_Bytecode), psoPrepareTemporal);
+        makePso(kNeural_CopyMotionTexToBuffer_Bytecode, sizeof(kNeural_CopyMotionTexToBuffer_Bytecode), psoCopyMotion);
 
         dummyBuffer = pool->acquire(bufDesc(64, true), D3D12_HEAP_TYPE_DEFAULT,
                                     D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        dummyTex = pool->acquire(texDesc(1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT),
+                                 D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE,
+                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         zeroHashUpload = pool->acquire(bufDesc(32, false), D3D12_HEAP_TYPE_UPLOAD,
                                        D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
         void* p = nullptr;
@@ -273,29 +312,38 @@ struct NeuralGpuPipeline::Impl {
         zeroHashUpload.get()->Unmap(0, nullptr);
     }
 
-    void ensureScratch(int sw, int sh, int tw, int th) {
-        if (scratchSW == sw && scratchSH == sh && scratchTW == tw && scratchTH == th &&
-            controlledResidual.get() && horizResidual.get()) {
+    void ensureDownsampleScratch(int sw, int th) {
+        if (dsSW == sw && dsTH == th && dsIntermediate.get()) {
             return;
         }
         dsIntermediate = {};
+        dsIntermediate = pool->acquire(texDesc(sw, th, DXGI_FORMAT_R16G16B16A16_FLOAT),
+                                       D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE,
+                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        dsSW = sw;
+        dsTH = th;
+    }
+
+    void ensureResidualScratch(int sw, int sh, int tw, int th, bool needsUpsample) {
+        if (resSW == sw && resSH == sh && resTW == tw && resTH == th &&
+            controlledResidual.get() && (!needsUpsample || horizResidual.get())) {
+            return;
+        }
         controlledResidual = {};
         horizResidual = {};
-        if (tw < sw || th < sh) {
-            dsIntermediate = pool->acquire(texDesc(sw, th, DXGI_FORMAT_R16G16B16A16_FLOAT),
-                                           D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE,
-                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        }
         controlledResidual = pool->acquire(texDesc(tw, th, DXGI_FORMAT_R16G16B16A16_FLOAT),
                                            D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE,
                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        horizResidual = pool->acquire(texDesc(sw, th, DXGI_FORMAT_R16G16B16A16_FLOAT),
-                                      D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE,
-                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        scratchSW = sw;
-        scratchSH = sh;
-        scratchTW = tw;
-        scratchTH = th;
+        if (needsUpsample) {
+            horizResidual = pool->acquire(texDesc(sw, th, DXGI_FORMAT_R16G16B16A16_FLOAT),
+                                          D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE,
+                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        resSW = sw;
+        resSH = sh;
+        resTW = tw;
+        resTH = th;
+        resNeedsHoriz = needsUpsample;
     }
 
     UINT allocBlock(UINT count) {
@@ -412,7 +460,7 @@ void NeuralGpuPipeline::recordDownsampleColor(ID3D12GraphicsCommandList* cmd,
                                               ID3D12Resource* proxyFullTex,
                                               ID3D12Resource* reducedColorTex, int sourceWidth,
                                               int sourceHeight, int targetWidth, int targetHeight) {
-    impl_->ensureScratch(sourceWidth, sourceHeight, targetWidth, targetHeight);
+    impl_->ensureDownsampleScratch(sourceWidth, targetHeight);
     const Feature18Settings dummySettings{};
     const NeuralPostOptions dummyOpts{};
     const auto c =
@@ -492,10 +540,36 @@ void NeuralGpuPipeline::recordDetailAndComposite(
     ID3D12Resource* reducedColorTex, ID3D12Resource* reducedDenoisedTex,
     ID3D12Resource* hostOutputBuffer, int sourceWidth, int sourceHeight, int targetWidth,
     int targetHeight, const Feature18Settings& settings, const NeuralPostOptions& opts) {
-    impl_->ensureScratch(sourceWidth, sourceHeight, targetWidth, targetHeight);
     const UINT pixels = static_cast<UINT>(sourceWidth) * static_cast<UINT>(sourceHeight);
-    const auto c =
-        buildConstants(sourceWidth, sourceHeight, targetWidth, targetHeight, settings, opts);
+    const bool needsUpsample = (sourceWidth != targetWidth) || (sourceHeight != targetHeight);
+    const bool directComposite =
+        !needsUpsample && settings.detail.diagnosticView == DiagnosticView::Off;
+
+    // Single-pass direct composite fast path at 100% scale (non-debug):
+    // skips ControlledResidual scratch allocation, UpsampleResidualHorizontal, and CompositeToHostVertical.
+    if (directComposite) {
+        const auto c = buildConstants(sourceWidth, sourceHeight, targetWidth, targetHeight,
+                                      settings, opts, false, false, kNeuralFlagDirectComposite);
+        const UINT base = impl_->allocBlock(6);
+        impl_->createTexSrv(base + 0, reducedColorTex, reducedColorTex->GetDesc().Format);
+        impl_->createTexSrv(base + 1, reducedDenoisedTex, reducedDenoisedTex->GetDesc().Format);
+        impl_->createBufSrv(base + 2, hostInputBuffer, 16, pixels);
+        impl_->createBufSrv(base + 3, impl_->dummyBuffer.get(), 16, 1);
+        impl_->createTexUav(base + 4, impl_->dummyTex.get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        impl_->createBufUav(base + 5, hostOutputBuffer, 16, pixels);
+        impl_->bindAndDispatch(cmd, impl_->psoPrepareResidual.Get(), c, base, base + 4,
+                               static_cast<UINT>((sourceWidth + 7) / 8),
+                               static_cast<UINT>((sourceHeight + 7) / 8));
+        const auto uav = uavBarrier(hostOutputBuffer);
+        cmd->ResourceBarrier(1, &uav);
+        return;
+    }
+
+    impl_->ensureResidualScratch(sourceWidth, sourceHeight, targetWidth, targetHeight, needsUpsample);
+    const std::uint32_t resFlags =
+        (needsUpsample && isHdrEncoding(settings.inputEncoding)) ? kNeuralFlagHdrProxyResidual : 0u;
+    const auto c = buildConstants(sourceWidth, sourceHeight, targetWidth, targetHeight, settings,
+                                  opts, false, false, resFlags);
 
     // 1. PrepareResidual @ TargetExtent
     {
@@ -511,7 +585,6 @@ void NeuralGpuPipeline::recordDetailAndComposite(
                                static_cast<UINT>((targetHeight + 7) / 8));
     }
 
-    const bool needsUpsample = (sourceWidth != targetWidth) || (sourceHeight != targetHeight);
     ID3D12Resource* horizSrc = impl_->controlledResidual.get();
     if (needsUpsample) {
         const auto toSrv =
@@ -593,9 +666,9 @@ void NeuralGpuPipeline::recordApplyOutputView(ID3D12GraphicsCommandList* cmd,
     impl_->createBufUav(base + 5, impl_->dummyBuffer.get(), 16, 1);
 
     const Feature18Settings dummySettings{};
-    auto c =
-        buildConstants(sourceWidth, sourceHeight, sourceWidth, sourceHeight, dummySettings, opts);
-    c.padding0 = addDeltaMode ? 1u : 0u;
+    const auto c = buildConstants(sourceWidth, sourceHeight, sourceWidth, sourceHeight,
+                                  dummySettings, opts, false, false,
+                                  addDeltaMode ? kNeuralFlagAddDeltaMode : 0u);
     impl_->bindAndDispatch(cmd, impl_->psoApplyView.Get(), c, base, base + 4,
                            static_cast<UINT>((sourceWidth + 7) / 8),
                            static_cast<UINT>((sourceHeight + 7) / 8));
@@ -698,11 +771,11 @@ void NeuralGpuPipeline::recordDensifyNvofToMotion(
         c.premultiplied = sw;
         c.flipY = sh;
         std::uint32_t flags = 0;
-        if (bidirectional && bwdSparseBuf) flags |= 1u;
-        if (hasCost && fwdCostBuf) flags |= 2u;
-        if (wantFull) flags |= 4u;
-        if (fullOnly) flags |= 8u;
-        c.writeGuide = flags;
+        if (bidirectional && bwdSparseBuf) flags |= kNeuralFlagNvofBidir;
+        if (hasCost && fwdCostBuf) flags |= kNeuralFlagNvofHasCost;
+        if (wantFull) flags |= kNeuralFlagNvofWriteFull;
+        if (fullOnly) flags |= kNeuralFlagNvofFullOnly;
+        c.flags = flags;
 
         const int dw = fullOnly ? sourceWidth : targetWidth;
         const int dh = fullOnly ? sourceHeight : targetHeight;
@@ -737,9 +810,9 @@ void NeuralGpuPipeline::recordPrepareTemporalInput(
     impl_->createBufUav(base + 5, guideOutBuf, 4, pixels);
 
     const NeuralPostOptions dummyOpts{};
-    auto c =
-        buildConstants(sourceWidth, sourceHeight, sourceWidth, sourceHeight, settings, dummyOpts);
-    c.padding0 = isFlowPlus ? 1u : 0u;
+    const auto c = buildConstants(sourceWidth, sourceHeight, sourceWidth, sourceHeight, settings,
+                                  dummyOpts, false, false,
+                                  isFlowPlus ? kNeuralFlagIsFlowPlus : 0u);
     impl_->bindAndDispatch(cmd, impl_->psoPrepareTemporal.Get(), c, base, base + 4,
                            static_cast<UINT>((sourceWidth + 7) / 8),
                            static_cast<UINT>((sourceHeight + 7) / 8));
@@ -747,11 +820,37 @@ void NeuralGpuPipeline::recordPrepareTemporalInput(
     cmd->ResourceBarrier(2, uavs);
 }
 
+void NeuralGpuPipeline::recordCopyMotionTexToBuffer(ID3D12GraphicsCommandList* cmd,
+                                                    ID3D12Resource* motionTex,
+                                                    ID3D12Resource* fullMotionOutBuf,
+                                                    int flowWidth, int flowHeight, int sourceWidth,
+                                                    int sourceHeight) {
+    const UINT fullPixels = static_cast<UINT>(sourceWidth) * static_cast<UINT>(sourceHeight);
+    const UINT base = impl_->allocBlock(6);
+    impl_->createTexSrv(base + 0, motionTex, motionTex->GetDesc().Format);
+    impl_->createBufSrv(base + 1, impl_->dummyBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 2, impl_->dummyBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 3, impl_->dummyBuffer.get(), 16, 1);
+    impl_->createBufUav(base + 4, fullMotionOutBuf, 8, fullPixels);
+    impl_->createBufUav(base + 5, impl_->dummyBuffer.get(), 16, 1);
+
+    const Feature18Settings dummySettings{};
+    const NeuralPostOptions dummyOpts{};
+    const auto c = buildConstants(sourceWidth, sourceHeight, flowWidth, flowHeight, dummySettings,
+                                  dummyOpts);
+    impl_->bindAndDispatch(cmd, impl_->psoCopyMotion.Get(), c, base, base + 4,
+                           static_cast<UINT>((sourceWidth + 7) / 8),
+                           static_cast<UINT>((sourceHeight + 7) / 8));
+    const auto uav = uavBarrier(fullMotionOutBuf);
+    cmd->ResourceBarrier(1, &uav);
+}
+
 void NeuralGpuPipeline::markSubmitted(ID3D12Fence* fence, std::uint64_t fenceValue) {
     impl_->dsIntermediate.submitted(fence, fenceValue);
     impl_->controlledResidual.submitted(fence, fenceValue);
     impl_->horizResidual.submitted(fence, fenceValue);
     impl_->dummyBuffer.submitted(fence, fenceValue);
+    impl_->dummyTex.submitted(fence, fenceValue);
     impl_->zeroHashUpload.submitted(fence, fenceValue);
 }
 
@@ -759,7 +858,9 @@ void NeuralGpuPipeline::resetScratch() {
     impl_->dsIntermediate = {};
     impl_->controlledResidual = {};
     impl_->horizResidual = {};
-    impl_->scratchSW = impl_->scratchSH = impl_->scratchTW = impl_->scratchTH = 0;
+    impl_->dsSW = impl_->dsTH = 0;
+    impl_->resSW = impl_->resSH = impl_->resTW = impl_->resTH = 0;
+    impl_->resNeedsHoriz = false;
 }
 
 }  // namespace resolve_dlss5

@@ -37,19 +37,20 @@ constexpr char kPluginName[] = "DLSS Neural Video Experimental";
 constexpr char kPluginGrouping[] = "DLSS Experimental";
 constexpr char kPluginDescription[] =
     "Resolve DLSS5 " RESOLVE_DLSS5_VERSION
-    ". SDR/HDR neural video filter powered by DLSSNR (Magpie 0.6.14 parity) with "
+    ". SDR/HDR neural video filter powered by DLSSNR (Magpie 0.7.2 parity) with "
     "GPU-accelerated Oklab/frequency/protection controls, manual inference scaling (25-100%), "
     "1-3 independent NR passes, CUDA-D3D12 zero-copy bridge, interactive Split View overlay, "
-    "bidirectional NVOF/AMDOF motion guidance, and temporal anti-flicker.";
+    "Project Laminar v0.5.0 / NVOF / AMDOF motion guidance, and temporal anti-flicker.";
 constexpr char kPluginIdentifier[] = "com.saog.resolve.dlss5";
 constexpr int kPluginVersionMajor = 0;
-constexpr int kPluginVersionMinor = 5;
+constexpr int kPluginVersionMinor = 6;
 
 // Primary visible parameter IDs
 constexpr char kParamColorSpace[] = "nrColorSpace";
 constexpr char kParamModelPreset[] = "nrModelPreset";
 constexpr char kParamResidualStrength[] = "nrResidualStrength";
 constexpr char kParamOutputMix[] = "nrOutputMix";
+constexpr char kParamApplyMagpie072Preset[] = "nrApplyMagpie072Preset";
 
 constexpr char kParamResidualChroma[] = "nrResidualChroma";
 constexpr char kParamResidualLightness[] = "nrResidualLightness";
@@ -83,6 +84,7 @@ constexpr char kParamHdrTransfer[] = "nrHdrTransferStrength";
 constexpr char kParamFlowMethod[] = "nrOpticalFlowMethod";
 constexpr char kParamAmdQuality[] = "nrAmdFlowQuality";
 constexpr char kParamNvidiaQuality[] = "nrNvidiaFlowQuality";
+constexpr char kParamLaminarQuality[] = "nrLaminarFlowQuality";
 constexpr char kParamExternalMotion[] = "nrExternalMotion";
 constexpr char kParamExternalWarning[] = "nrExternalMotionWarning";
 constexpr char kParamExternalX[] = "nrExternalXChannel";
@@ -153,6 +155,30 @@ bool isHdrEncoding(resolve_dlss5::InputEncoding e) noexcept {
     return e == resolve_dlss5::InputEncoding::Pq || e == resolve_dlss5::InputEncoding::Hlg ||
            e == resolve_dlss5::InputEncoding::LinearScRgb ||
            e == resolve_dlss5::InputEncoding::LinearRec2020;
+}
+
+bool isLaminarFlow(resolve_dlss5::FlowMethod m) noexcept {
+    return m == resolve_dlss5::FlowMethod::LaminarDis ||
+           m == resolve_dlss5::FlowMethod::LaminarCpmLk;
+}
+
+bool isZeroCopyGpuFlow(resolve_dlss5::FlowMethod m) noexcept {
+    return m == resolve_dlss5::FlowMethod::Nvidia || isLaminarFlow(m);
+}
+
+int activeFlowQualityFor(const resolve_dlss5::FlowSettings& f) noexcept {
+    switch (f.method) {
+        case resolve_dlss5::FlowMethod::Amd:
+            return f.amdQuality;
+        case resolve_dlss5::FlowMethod::Nvidia:
+            return f.nvidiaQuality;
+        case resolve_dlss5::FlowMethod::LaminarDis:
+        case resolve_dlss5::FlowMethod::LaminarCpmLk:
+            return f.laminarQuality;
+        case resolve_dlss5::FlowMethod::None:
+        default:
+            return 0;
+    }
 }
 
 class ResolveDlss5Plugin final : public OFX::ImageEffect {
@@ -314,12 +340,12 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
                 }
             }
 
-            // Use direct zero-copy GPU bridge for full-frame Flow=None, Flow=NVOF, and GPU Anti-flicker!
+            // Use direct zero-copy GPU bridge for full-frame Flow=None, NVOF, Laminar, and GPU AF!
             const auto demand = demandedFlowAt(arguments.time);
+            const bool gpuFlowActive = isZeroCopyGpuFlow(demand.method);
             const bool canUseZeroCopyGpu =
                 fullFrameWindow && !flow.external &&
-                (demand.method == resolve_dlss5::FlowMethod::None ||
-                 demand.method == resolve_dlss5::FlowMethod::Nvidia);
+                (demand.method == resolve_dlss5::FlowMethod::None || gpuFlowActive);
             if (canUseZeroCopyGpu) {
                 if (resetRequested_) {
                     timeline_.invalidate();
@@ -345,14 +371,12 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
                 const bool resetHistory = !sameFrame && !sequential;
 
                 const double refTime =
-                    demand.method == resolve_dlss5::FlowMethod::Nvidia
-                        ? referenceTime(arguments.time)
-                        : arguments.time;
-                const bool hasPrevFrame =
-                    (demand.method == resolve_dlss5::FlowMethod::Nvidia && refTime != arguments.time);
+                    gpuFlowActive ? referenceTime(arguments.time) : arguments.time;
+                const bool hasPrevFrame = (gpuFlowActive && refTime != arguments.time);
+                const int activeFlowQuality = activeFlowQualityFor(demand);
 
                 resolve_dlss5::GpuFrameCacheKey cacheKey{};
-                cacheKey.valid = !afActive;  // Keep temporal frames advancing cleanly
+                cacheKey.valid = true;
                 cacheKey.time = arguments.time;
                 try {
                     cacheKey.uniqueId = source->getUniqueIdentifier();
@@ -362,7 +386,7 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
                 cacheKey.width = width;
                 cacheKey.height = height;
                 cacheKey.flowMethod = static_cast<int>(demand.method);
-                cacheKey.flowQuality = demand.nvidiaQuality;
+                cacheKey.flowQuality = activeFlowQuality;
                 cacheKey.hasRef = hasPrevFrame;
 
                 const bool willHitCache =
@@ -371,16 +395,20 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
 
                 std::unique_ptr<OFX::Image> refImage;
                 resolve_dlss5::CudaBridgeNvofRequest nvofReq{};
-                if (demand.method == resolve_dlss5::FlowMethod::Nvidia && !willHitCache) {
+                if (gpuFlowActive && !willHitCache) {
                     nvofReq.enabled = true;
-                    nvofReq.opticalFlow = &flow_;
+                    nvofReq.opticalFlow =
+                        demand.method == resolve_dlss5::FlowMethod::Nvidia ? &flow_ : nullptr;
+                    nvofReq.method = demand.method;
                     nvofReq.quality = demand.nvidiaQuality;
+                    nvofReq.laminarQuality = demand.laminarQuality;
                     nvofReq.hasPrevFrame = hasPrevFrame;
                     nvofReq.time = arguments.time;
                     nvofReq.frameStep = step;
                     if (hasPrevFrame &&
                         !cudaBridge_->canReusePrevProxy(arguments.time, step, width, height,
-                                                        settings, resetHistory)) {
+                                                        settings, resetHistory, demand.method,
+                                                        activeFlowQuality)) {
                         renderStage_ = "fetch-cuda-reference";
                         refImage.reset(sourceClip_->fetchImage(refTime));
                         validateImage(refImage.get());
@@ -393,6 +421,10 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
                     }
                 }
 
+                const GpuTemporalEncodingKey currentTempEnc{
+                    settings.inputEncoding, settings.paperWhiteScale, settings.referenceWhiteNits,
+                    settings.peakNits,      settings.premultiplied,   settings.hdrTransferStrength};
+
                 resolve_dlss5::GpuTemporalInput gpuTemp{};
                 bool afGpuReady = false;
                 if (afActive) {
@@ -402,17 +434,29 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
                         if (!runtime_->deviceForPostprocessing()) runtime_->ensureDevice();
                         if (auto* dev = runtime_->deviceForPostprocessing()) {
                             if (!gpuTemporal_ || gpuTemporal_->device() != dev) {
-                                gpuTemporal_ = std::make_shared<resolve_dlss5::TemporalGpu>(dev);
+                                gpuTemporal_ = std::make_shared<resolve_dlss5::TemporalGpu>(
+                                    dev, runtime_->resourcePool());
                                 lastGpuTemporalValid_ = false;
                             }
+                            const bool sameTemporalState =
+                                lastGpuTemporalValid_ && !resetHistory &&
+                                lastGpuTemporalWidth_ == width &&
+                                lastGpuTemporalHeight_ == height &&
+                                lastGpuTemporalSettings_ == temporal &&
+                                lastGpuTemporalDetail_ == settings.detail &&
+                                lastGpuTemporalEncoding_ == currentTempEnc;
+                            const bool afSameFrameReuse =
+                                sameTemporalState && sameFrame && willHitCache &&
+                                std::abs(arguments.time - lastGpuTemporalTime_) < 1e-6 &&
+                                lastGpuTemporalUniqueId_ == cacheKey.uniqueId &&
+                                lastGpuTemporalFlowMethod_ == demand.method &&
+                                lastGpuTemporalFlowQuality_ == activeFlowQuality;
                             const double dt =
                                 lastGpuTemporalValid_ ? (arguments.time - lastGpuTemporalTime_) / fps
                                                       : 0.0;
                             const bool afContinuous =
-                                lastGpuTemporalValid_ && !resetHistory && dt > 0 &&
+                                sameTemporalState && !afSameFrameReuse && dt > 0 &&
                                 std::abs(arguments.time - lastGpuTemporalTime_ - step) < 1e-6 &&
-                                lastGpuTemporalWidth_ == width && lastGpuTemporalHeight_ == height &&
-                                lastGpuTemporalSettings_ == temporal &&
                                 (!resolve_dlss5::needsTemporalMotion(temporal.mode) ||
                                  (hasPrevFrame && std::abs(step - 1.0) < 1e-6));
                             const float afWeight =
@@ -424,6 +468,7 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
                             gpuTemp.isFlowPlus =
                                 (temporal.mode == resolve_dlss5::AntiFlickerMode::FlowPlus);
                             gpuTemp.needsMotion = resolve_dlss5::needsTemporalMotion(temporal.mode);
+                            gpuTemp.reuseLastDelta = afSameFrameReuse;
                             gpuTemp.recordCallback =
                                 [tempGpuPtr, width, height, temporal, afWeight, dt, afContinuous](
                                     ID3D12GraphicsCommandList* cmd, ID3D12Resource* currentDeltaBuf,
@@ -469,21 +514,34 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
                     lastCudaTimeValid_ = true;
                     if (afGpuReady) {
                         lastGpuTemporalTime_ = arguments.time;
+                        lastGpuTemporalUniqueId_ = cacheKey.uniqueId;
                         lastGpuTemporalWidth_ = width;
                         lastGpuTemporalHeight_ = height;
                         lastGpuTemporalSettings_ = temporal;
+                        lastGpuTemporalDetail_ = settings.detail;
+                        lastGpuTemporalEncoding_ = currentTempEnc;
+                        lastGpuTemporalFlowMethod_ = demand.method;
+                        lastGpuTemporalFlowQuality_ = activeFlowQuality;
                         lastGpuTemporalValid_ = true;
                     }
                     ++renderCount_;
                     const auto end = Clock::now();
                     if (renderCount_ <= 3 || end - lastTimingLog_ >= std::chrono::seconds(1)) {
                         lastTimingLog_ = end;
+                        const char* flowTag =
+                            !nvofReq.enabled
+                                ? "off"
+                                : (nvofReq.method == resolve_dlss5::FlowMethod::LaminarDis
+                                       ? "laminar-dis"
+                                       : (nvofReq.method == resolve_dlss5::FlowMethod::LaminarCpmLk
+                                              ? "laminar-cpmlk"
+                                              : "nvof"));
                         resolve_dlss5::writeDiagnosticLog(
                             "CUDA-D3D12 zero-copy render ms: time=" +
                             std::to_string(arguments.time) + ", size=" + std::to_string(width) +
                             "x" + std::to_string(height) + ", scale=" +
                             std::to_string(settings.inferenceScalePercent) +
-                            "%, nvof=" + (nvofReq.enabled ? "gpu" : "off") +
+                            "%, flow=" + flowTag +
                             ", af=" + (afGpuReady ? "gpu" : "off") +
                             ", cache=" + (nrTimings.passCacheHit ? "hit" : "miss") +
                             ", total=" + std::to_string(milliseconds(start, end)) +
@@ -864,9 +922,31 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
             refreshParameterVisibility(true, args.time);
         }
 
+        if (name == kParamApplyMagpie072Preset) {
+            modelPreset_->setValue(2);
+            autoMask_->setValue(true);
+            uiCorrection_->setValue(true);
+            skinStructure_->setValue(0.25);
+            fetchDoubleParam(kParamLowFrequency)->setValue(1.25);
+            fetchDoubleParam(kParamChromaProtection)->setValue(0.5);
+            fetchDoubleParam(kParamDarkProtection)->setValue(0.75);
+            fetchDoubleParam(kParamHighlightProtection)->setValue(1.0);
+            fetchDoubleParam(kParamCompression)->setValue(0.1);
+            fetchChoiceParam(kParamFlowMethod)->setValue(3);
+            fetchChoiceParam(kParamLaminarQuality)->setValue(2);
+            fetchChoiceParam(kParamAfMode)->setValue(2);
+            refreshParameterVisibility(true, args.time);
+            resetRequested_ = true;
+            antiFlicker_.invalidate();
+            lastGpuTemporalValid_ = false;
+            updateRuntimeStatusLabel();
+            return;
+        }
+
         if (name == kParamReset) {
             resetRequested_ = true;
             antiFlicker_.invalidate();
+            lastGpuTemporalValid_ = false;
             updateRuntimeStatusLabel();
             return;
         }
@@ -886,18 +966,21 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
              !resolve_dlss5::needsTemporalMotion(antiFlickerAt(args.time).mode)))
             return;
         if ((flow.external && (name == kParamFlowMethod || name == kParamAmdQuality ||
-                               name == kParamNvidiaQuality)) ||
+                               name == kParamNvidiaQuality || name == kParamLaminarQuality)) ||
             (!flow.external && name.starts_with("nrExternal")) ||
             (!flow.external && name == kParamAmdQuality &&
              flow.method != resolve_dlss5::FlowMethod::Amd) ||
             (!flow.external && name == kParamNvidiaQuality &&
-             flow.method != resolve_dlss5::FlowMethod::Nvidia))
+             flow.method != resolve_dlss5::FlowMethod::Nvidia) ||
+            (!flow.external && name == kParamLaminarQuality && !isLaminarFlow(flow.method)))
             return;
 
         if (name.starts_with("nrAntiFlicker") || name == kParamAfFlow ||
             (nrFlow.method == resolve_dlss5::FlowMethod::None &&
-             (name == kParamAmdQuality || name == kParamNvidiaQuality))) {
+             (name == kParamAmdQuality || name == kParamNvidiaQuality ||
+              name == kParamLaminarQuality))) {
             antiFlicker_.invalidate();
+            lastGpuTemporalValid_ = false;
             return;
         }
 
@@ -918,10 +1001,14 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
                 return;
             resetRequested_ = true;
         }
-        if (name != kParamOutputMix && name != kParamOutputView && name != kParamSplitPosition)
+        if (name != kParamOutputMix && name != kParamOutputView && name != kParamSplitPosition) {
             antiFlicker_.invalidate();
-        if (name == kParamOutputMix && outputMix_->getValueAtTime(args.time) == 0.0)
+            lastGpuTemporalValid_ = false;
+        }
+        if (name == kParamOutputMix && outputMix_->getValueAtTime(args.time) == 0.0) {
             antiFlicker_.invalidate();
+            lastGpuTemporalValid_ = false;
+        }
         updateRuntimeStatusLabel();
     }
 
@@ -1174,6 +1261,7 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
         s.method = static_cast<resolve_dlss5::FlowMethod>(getChoice(kParamFlowMethod));
         s.amdQuality = getChoice(kParamAmdQuality);
         s.nvidiaQuality = getChoice(kParamNvidiaQuality) + 1;
+        s.laminarQuality = std::clamp(getChoice(kParamLaminarQuality), 0, 2);
         s.external = isFusionContext() && getBool(kParamExternalMotion);
         s.xChannel = getChoice(kParamExternalX);
         s.yChannel = getChoice(kParamExternalY);
@@ -1186,15 +1274,31 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
 
     resolve_dlss5::FlowSettings demandedFlowAt(double time, bool atTime = true) const {
         const auto s = antiFlickerAt(time, atTime);
-        int fallback = 1;
+        int fallback = 2;
         auto* p = fetchChoiceParam(kParamAfFlow);
         if (atTime)
             p->getValueAtTime(time, fallback);
         else
             p->getValue(fallback);
+        resolve_dlss5::FlowMethod fbMethod = resolve_dlss5::FlowMethod::LaminarDis;
+        switch (fallback) {
+            case 0:
+                fbMethod = resolve_dlss5::FlowMethod::Amd;
+                break;
+            case 1:
+                fbMethod = resolve_dlss5::FlowMethod::Nvidia;
+                break;
+            case 3:
+                fbMethod = resolve_dlss5::FlowMethod::LaminarCpmLk;
+                break;
+            case 2:
+            default:
+                fbMethod = resolve_dlss5::FlowMethod::LaminarDis;
+                break;
+        }
         return resolve_dlss5::guidanceDemand(
             flowAt(time, atTime), resolve_dlss5::needsTemporalMotion(s.mode) && s.strength > 0,
-            fallback == 0 ? resolve_dlss5::FlowMethod::Amd : resolve_dlss5::FlowMethod::Nvidia);
+            fbMethod);
     }
 
     double referenceTime(double time) const {
@@ -1265,6 +1369,7 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
         show(kParamAmdQuality, !flow.external && demand.method == resolve_dlss5::FlowMethod::Amd);
         show(kParamNvidiaQuality,
              !flow.external && demand.method == resolve_dlss5::FlowMethod::Nvidia);
+        show(kParamLaminarQuality, !flow.external && isLaminarFlow(demand.method));
 
         show(kParamExternalMotion, fusion);
         for (const char* id : {kParamExternalX, kParamExternalY, kParamExternalUnits,
@@ -1524,13 +1629,28 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
     int lastOutputView_ = 0;
     double lastOutputMix_ = 1.0;
     float lastSplitPosition_ = 0.5f;
+    struct GpuTemporalEncodingKey {
+        resolve_dlss5::InputEncoding encoding = resolve_dlss5::InputEncoding::Automatic;
+        float paperWhiteScale = 1.0f;
+        float referenceWhiteNits = 203.0f;
+        float peakNits = 1000.0f;
+        bool premultiplied = false;
+        float hdrTransferStrength = 1.0f;
+        bool operator==(const GpuTemporalEncodingKey&) const = default;
+    };
+
     double lastCudaTime_ = 0.0;
     bool lastCudaTimeValid_ = false;
     std::shared_ptr<resolve_dlss5::TemporalGpu> gpuTemporal_;
     double lastGpuTemporalTime_ = 0.0;
+    std::string lastGpuTemporalUniqueId_;
     int lastGpuTemporalWidth_ = 0;
     int lastGpuTemporalHeight_ = 0;
     resolve_dlss5::AntiFlickerSettings lastGpuTemporalSettings_{};
+    resolve_dlss5::DetailSettings lastGpuTemporalDetail_{};
+    GpuTemporalEncodingKey lastGpuTemporalEncoding_{};
+    resolve_dlss5::FlowMethod lastGpuTemporalFlowMethod_ = resolve_dlss5::FlowMethod::None;
+    int lastGpuTemporalFlowQuality_ = 0;
     bool lastGpuTemporalValid_ = false;
     std::vector<float> stagingSrc_;
     std::vector<float> stagingDst_;
@@ -1864,6 +1984,16 @@ void ResolveDlss5PluginFactory::describeInContext(OFX::ImageEffectDescriptor& de
     colorTone->setOpen(true);
     page->addChild(*colorTone);
 
+    auto* presetBtn = descriptor.definePushButtonParam(kParamApplyMagpie072Preset);
+    presetBtn->setLabels("Apply Magpie 0.7.2 Preset", "Apply Magpie 0.7.2 Preset",
+                         "Apply Magpie 0.7.2 Preset");
+    presetBtn->setHint(
+        "Applies Magpie 0.7.2 recommended settings (CC Small FP8, Auto Mask, UI Correction, "
+        "Skin 0.25, Low Freq 1.25, Chroma/Dark/Highlight Protection 0.5/0.75/1.0, Compression 0.1, "
+        "Laminar DIS++ Quality, Flow Anti-flicker).");
+    presetBtn->setParent(*colorTone);
+    page->addChild(*presetBtn);
+
     page->addChild(*defineDouble(descriptor, kParamResidualChroma, "Chroma Strength",
                                  "Scales Oklab chroma (a/b) changes introduced by DLSSNR.", 1.0,
                                  0.0, 2.0, 0.0, 2.0, 0.05, 2, colorTone));
@@ -2043,8 +2173,9 @@ void ResolveDlss5PluginFactory::describeInContext(OFX::ImageEffectDescriptor& de
 
     page->addChild(*defineChoice(
         descriptor, kParamFlowMethod, "Flow Method",
-        "Internal optical flow estimator shared across all NR passes and Flow anti-flicker.", 2,
-        {"None", "AMD FidelityFX", "NVIDIA Optical Flow"}, motionAf));
+        "Internal optical flow estimator shared across all NR passes and Flow anti-flicker.", 3,
+        {"None", "AMD FidelityFX", "NVIDIA Optical Flow", "Laminar DIS++", "Laminar CPM-LK"},
+        motionAf));
     page->addChild(*defineChoice(
         descriptor, kParamAmdQuality, "AMD Flow Quality",
         "Performance runs half-resolution; Quality runs full-resolution FidelityFX optical flow.", 1,
@@ -2053,6 +2184,10 @@ void ResolveDlss5PluginFactory::describeInContext(OFX::ImageEffectDescriptor& de
         descriptor, kParamNvidiaQuality, "NVIDIA Flow Quality",
         "Bidirectional NVOF with hardware cost confidence (4/FAST to 2/SLOW). Balanced (4/MEDIUM) matches Magpie 0.6.14.", 1,
         {"Performance", "Balanced", "Quality", "High Quality", "Highest Quality"}, motionAf));
+    page->addChild(*defineChoice(
+        descriptor, kParamLaminarQuality, "Laminar Flow Quality",
+        "Project Laminar v0.5.0 optical flow preset (Fast / Balanced / Quality).", 2,
+        {"Fast", "Balanced", "Quality"}, motionAf));
 
     // Fusion-only External MV controls (hidden on Edit/Color pages)
     page->addChild(*defineBoolean(
@@ -2095,8 +2230,8 @@ void ResolveDlss5PluginFactory::describeInContext(OFX::ImageEffectDescriptor& de
         {"Off", "Static", "Flow", "Flow+", "Low Frequency"}, motionAf));
     auto* afFlow = defineChoice(
         descriptor, kParamAfFlow, "AF Flow Provider",
-        "Optical flow used by anti-flicker when NR Flow Method is None.", 1,
-        {"AMD FidelityFX", "NVIDIA Optical Flow"}, motionAf);
+        "Optical flow used by anti-flicker when NR Flow Method is None.", 2,
+        {"AMD FidelityFX", "NVIDIA Optical Flow", "Laminar DIS++", "Laminar CPM-LK"}, motionAf);
     auto* afStr = defineDouble(descriptor, kParamAfStrength, "AF Strength",
                                "Blends temporal stabilization strength (0 = bypass).", 1.0, 0.0, 1.0,
                                0.0, 1.0, 0.05, 2, motionAf);

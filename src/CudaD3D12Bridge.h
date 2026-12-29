@@ -10,15 +10,16 @@
 
 #include "Feature18Parameters.h"
 #include "Feature18Runtime.h"
+#include "OpticalFlow.h"
 
 namespace resolve_dlss5 {
-
-class OpticalFlow;
 
 struct CudaBridgeNvofRequest {
     bool enabled = false;
     OpticalFlow* opticalFlow = nullptr;
-    int quality = 2;              // 1..5
+    FlowMethod method = FlowMethod::Nvidia;
+    int quality = 2;              // NVOF 1..5
+    int laminarQuality = 2;       // Laminar 0=Fast, 1=Balanced, 2=Quality
     CUdeviceptr refPtr = 0;       // Optional previous-frame CUDA device ptr (only needed on seek)
     int refRowBytes = 0;
     bool hasPrevFrame = false;    // False on frame 0 (no previous frame exists)
@@ -53,11 +54,12 @@ class CudaD3D12Bridge final {
                  const GpuFrameCacheKey* cacheKey = nullptr);
 
     // Returns true if the bridge already has the packed previous-frame proxy in VRAM
-    // for a sequential frame at (time, frameStep, width, height, settings), so the caller
-    // can skip fetching the reference clip image from Resolve!
+    // for a sequential frame at (time, frameStep, width, height, settings, flowMethod, flowQuality),
+    // so the caller can skip fetching the reference clip image from Resolve!
     [[nodiscard]] bool canReusePrevProxy(double time, double frameStep, int width, int height,
-                                         const Feature18Settings& settings,
-                                         bool resetHistory) const noexcept;
+                                         const Feature18Settings& settings, bool resetHistory,
+                                         FlowMethod flowMethod = FlowMethod::Nvidia,
+                                         int flowQuality = -1) const noexcept;
 
     void reset();
     [[nodiscard]] bool isActive() const noexcept;

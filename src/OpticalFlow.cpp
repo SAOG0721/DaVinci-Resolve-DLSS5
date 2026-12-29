@@ -3,6 +3,7 @@
 
 #include <Windows.h>
 #include <cuda.h>
+#include <d3d12.h>
 #include <nvOpticalFlowCuda.h>
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 
 #include "AmdFlow.h"
 #include "ColorPipeline.h"
+#include "LaminarFlow.h"
 #include "ParallelRows.h"
 
 namespace resolve_dlss5 {
@@ -111,11 +113,14 @@ struct OpticalFlow::Impl {
     int width = 0, height = 0, quality = 0, grid = 4;
     std::vector<float> confidence;
     AmdFlow amd;
+    LaminarFlow laminar;
 
     // Cached CPU flow proxy from previous frame to avoid recomputing makeFlowProxy twice
     std::uint64_t cachedProxyHash = 0;
     int cachedProxyW = 0, cachedProxyH = 0;
     std::vector<unsigned char> cachedProxy;
+    FlowMethod lastCpuMethod = FlowMethod::None;
+    int lastLaminarQuality = -1;
 
     // GPU-native async NVOF state (borrows caller's CUDA context + CUstream)
     HMODULE gpuModule = nullptr;
@@ -413,9 +418,9 @@ struct OpticalFlow::Impl {
             return api.nvOFInit(handle, &init) == NV_OF_SUCCESS;
         };
 
-        // Bidirectional consistency via two-pass forward + backward NVOF execute
-        // (matching Magpie 0.6.14), with hardware cost output when supported.
-        bidirectional = true;
+        // Fast (q==1): single forward pass + cost; Balanced+ (q>=2): bidirectional + cost
+        // (matches GPU NVOF in initializeGpu).
+        bidirectional = (q >= 2);
         if (tryInit(true)) {
             costEnabled = true;
         } else {
@@ -639,15 +644,21 @@ struct OpticalFlow::Impl {
 
 OpticalFlow::OpticalFlow() : impl_(std::make_unique<Impl>()) {}
 OpticalFlow::~OpticalFlow() = default;
-void OpticalFlow::setSharedDevice(ID3D12Device* device) { impl_->amd.setSharedDevice(device); }
+void OpticalFlow::setSharedDevice(ID3D12Device* device) {
+    impl_->amd.setSharedDevice(device);
+    impl_->laminar.setSharedDevice(device, device ? device->GetAdapterLuid() : LUID{});
+}
 const std::vector<float>& OpticalFlow::lastConfidence() const noexcept { return impl_->confidence; }
 void OpticalFlow::reset() {
     impl_->destroy();
     impl_->destroyGpu();
     impl_->amd.reset();
+    impl_->laminar.reset();
     impl_->cachedProxy.clear();
     impl_->cachedProxyHash = 0;
     impl_->cachedProxyW = impl_->cachedProxyH = 0;
+    impl_->lastCpuMethod = FlowMethod::None;
+    impl_->lastLaminarQuality = -1;
 }
 void OpticalFlow::estimateGpuSparse(CUctx_st* callerContext, CUstream_st* stream,
                                     std::uint64_t currRgba8Ptr, std::uint64_t prevRgba8Ptr,
@@ -670,10 +681,13 @@ MotionField OpticalFlow::estimate(std::span<const float> current, std::span<cons
         throw std::invalid_argument("External mode must supply a validated motion field");
     if (s.method == FlowMethod::None) {
         impl_->confidence.clear();
+        impl_->lastCpuMethod = FlowMethod::None;
         return {};
     }
     if ((s.method == FlowMethod::Nvidia && (s.nvidiaQuality < 1 || s.nvidiaQuality > 5)) ||
-        (s.method == FlowMethod::Amd && (s.amdQuality < 0 || s.amdQuality > 1)))
+        (s.method == FlowMethod::Amd && (s.amdQuality < 0 || s.amdQuality > 1)) ||
+        ((s.method == FlowMethod::LaminarDis || s.method == FlowMethod::LaminarCpmLk) &&
+         (s.laminarQuality < 0 || s.laminarQuality > 2)))
         throw std::invalid_argument("Invalid optical flow quality");
 
     auto quickSampleHash = [&](std::span<const float> frame) noexcept -> std::uint64_t {
@@ -692,9 +706,10 @@ MotionField OpticalFlow::estimate(std::span<const float> current, std::span<cons
     };
 
     const std::uint64_t prevHash = quickSampleHash(previous);
+    const bool reusedPrevProxy = !impl_->cachedProxy.empty() && impl_->cachedProxyW == w &&
+                                 impl_->cachedProxyH == h && impl_->cachedProxyHash == prevHash;
     std::vector<unsigned char> b;
-    if (!impl_->cachedProxy.empty() && impl_->cachedProxyW == w && impl_->cachedProxyH == h &&
-        impl_->cachedProxyHash == prevHash) {
+    if (reusedPrevProxy) {
         b = std::move(impl_->cachedProxy);
     } else {
         b = makeFlowProxy(previous, w, h, codec);
@@ -705,10 +720,31 @@ MotionField OpticalFlow::estimate(std::span<const float> current, std::span<cons
     impl_->cachedProxyW = w;
     impl_->cachedProxyH = h;
 
-    if (s.method == FlowMethod::Nvidia) return impl_->nvidia(a, b, w, h, s.nvidiaQuality);
+    if (s.method == FlowMethod::Nvidia) {
+        impl_->lastCpuMethod = FlowMethod::Nvidia;
+        return impl_->nvidia(a, b, w, h, s.nvidiaQuality);
+    }
     if (s.method == FlowMethod::Amd) {
         impl_->confidence.clear();
+        impl_->lastCpuMethod = FlowMethod::Amd;
         return impl_->amd.estimate(a, b, w, h, s.amdQuality);
+    }
+    if (s.method == FlowMethod::LaminarDis || s.method == FlowMethod::LaminarCpmLk) {
+        impl_->confidence.clear();
+        const bool reuseLaminarPrev = reusedPrevProxy && impl_->lastCpuMethod == s.method &&
+                                      impl_->lastLaminarQuality == s.laminarQuality;
+        const bool useCpmLk = (s.method == FlowMethod::LaminarCpmLk);
+        try {
+            auto result = impl_->laminar.estimate(a.data(), b.data(), w, h, useCpmLk,
+                                                  s.laminarQuality, reuseLaminarPrev);
+            impl_->lastCpuMethod = s.method;
+            impl_->lastLaminarQuality = s.laminarQuality;
+            return result;
+        } catch (...) {
+            impl_->lastCpuMethod = FlowMethod::None;
+            impl_->lastLaminarQuality = -1;
+            throw;
+        }
     }
     throw std::invalid_argument("Unknown optical flow method");
 }

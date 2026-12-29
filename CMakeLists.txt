@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(ResolveDlss5 VERSION 0.5.0 LANGUAGES CXX RC)
+project(ResolveDlss5 VERSION 0.6.0 LANGUAGES CXX RC)
 
 if(NOT WIN32)
     message(FATAL_ERROR "ResolveDlss5 currently supports Windows only")
@@ -73,6 +73,7 @@ find_package(CUDAToolkit 12 REQUIRED)
 
 set(FIDELITYFX_SDK_ROOT "$ENV{FIDELITYFX_SDK_ROOT}" CACHE PATH "External FidelityFX SDK v2.3.0 root")
 set(NVOF_SDK_ROOT "$ENV{NVOF_SDK_ROOT}" CACHE PATH "External NVIDIA optical flow headers")
+set(LAMINAR_SDK_ROOT "$ENV{LAMINAR_SDK_ROOT}" CACHE PATH "External Project Laminar v0.5.0 source root")
 set(DXC_PATH "$ENV{DXC_PATH}" CACHE FILEPATH "DXC compiler for optical flow")
 if(NOT DXC_PATH)
     find_program(_resolved_dxc NAMES dxc.exe dxc)
@@ -93,16 +94,78 @@ foreach(required_path IN ITEMS
     endif()
 endforeach()
 
+foreach(required_path IN ITEMS
+        "${LAMINAR_SDK_ROOT}/include/laminar/laminar_engine.h"
+        "${LAMINAR_SDK_ROOT}/src/laminar_engine.cpp"
+        "${LAMINAR_SDK_ROOT}/src/laminar_shaders.cpp"
+        "${LAMINAR_SDK_ROOT}/shaders/lam_common.hlsli")
+    if(NOT EXISTS "${required_path}" OR IS_DIRECTORY "${required_path}")
+        message(FATAL_ERROR
+            "Project Laminar SDK file not found: ${required_path}\n"
+            "Set LAMINAR_SDK_ROOT in the environment or CMake cache.")
+    endif()
+endforeach()
+
+get_filename_component(_shader_compiler_directory "${DXC_PATH}" DIRECTORY)
+set(FXC_PATH "${_shader_compiler_directory}/fxc.exe" CACHE FILEPATH "FXC compiler for precompiled shaders")
+if(NOT EXISTS "${FXC_PATH}")
+    message(FATAL_ERROR "Set FXC_PATH to the Windows SDK fxc.exe for shader compilation")
+endif()
+
 set(FFX_SHADERS "${CMAKE_BINARY_DIR}/FidelityFXOpticalFlow")
 add_custom_target(GenerateOpticalFlowShaders
     COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/Generate-FidelityFXOpticalFlowShaders.ps1"
         -SdkDirectory "${FIDELITYFX_SDK_ROOT}" -OutputDirectory "${FFX_SHADERS}" -DxcPath "${DXC_PATH}"
     VERBATIM)
 
+set(LAMINAR_SHADER_DIRECTORY "${CMAKE_BINARY_DIR}/LaminarShaders")
+set(LAMINAR_SHADER_HEADERS
+    "${LAMINAR_SHADER_DIRECTORY}/cs_prep_l0.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_downsample_aa.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_scd_accumulate.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_scd_resolve.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_flat_prop_tile.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_refine_aux_l1.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_dis_coarse_seed.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_dis_refine.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_dis_consistency_fill.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_dis_edge_median.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_cpm_coarse_seed.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_cpm_jfa_propagate.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_cpm_consistency_fill.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_cpm_median_parabolic.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_cpm_median_only.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_refine_inverse_lk.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_upsample_pack.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_global_meta_reduce.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_upsample_forward.h"
+)
+add_custom_command(
+    OUTPUT ${LAMINAR_SHADER_HEADERS}
+    COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/Compile-LaminarShaders.ps1"
+        -SdkDirectory "${LAMINAR_SDK_ROOT}"
+        -OutputDirectory "${LAMINAR_SHADER_DIRECTORY}"
+        -FxcPath "${FXC_PATH}"
+    DEPENDS
+        "${LAMINAR_SDK_ROOT}/shaders/lam_common.hlsli"
+        "${LAMINAR_SDK_ROOT}/shaders/lam_feature_prep.hlsl"
+        "${LAMINAR_SDK_ROOT}/shaders/lam_flat_prop.hlsl"
+        "${LAMINAR_SDK_ROOT}/shaders/lam_solver_dis.hlsl"
+        "${LAMINAR_SDK_ROOT}/shaders/lam_solver_cpm.hlsl"
+        "${LAMINAR_SDK_ROOT}/shaders/lam_refine_lk.hlsl"
+        "${LAMINAR_SDK_ROOT}/shaders/lam_upsample_pack.hlsl"
+        scripts/Compile-LaminarShaders.ps1
+    VERBATIM)
+add_custom_target(CompileLaminarShaders DEPENDS ${LAMINAR_SHADER_HEADERS})
+set_source_files_properties("${LAMINAR_SDK_ROOT}/src/laminar_shaders.cpp" PROPERTIES OBJECT_DEPENDS "${LAMINAR_SHADER_HEADERS}")
+
 add_library(ResolveOpticalFlow STATIC
     src/OpticalFlow.cpp
     src/AmdFlow.cpp
+    src/LaminarFlow.cpp
     src/ColorPipeline.cpp
+    "${LAMINAR_SDK_ROOT}/src/laminar_engine.cpp"
+    "${LAMINAR_SDK_ROOT}/src/laminar_shaders.cpp"
     "${FFX_ROOT}/api/internal/ffx_assert.cpp"
     "${FFX_ROOT}/api/internal/ffx_message.cpp"
     "${FFX_ROOT}/api/internal/ffx_object_management.cpp"
@@ -110,17 +173,20 @@ add_library(ResolveOpticalFlow STATIC
     "${FFX_ROOT}/backend/dx12/ffx_backends_dx12.cpp"
     "${FFX_ROOT}/framegeneration/fsr3/internal/ffx_opticalflow.cpp"
     "${FFX_ROOT}/framegeneration/fsr3/internal/ffx_opticalflow_shaderblobs.cpp")
-add_dependencies(ResolveOpticalFlow GenerateOpticalFlowShaders)
+add_dependencies(ResolveOpticalFlow GenerateOpticalFlowShaders CompileLaminarShaders)
 target_include_directories(ResolveOpticalFlow PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${FFX_SHADERS}"
     "${NVOF_SDK_ROOT}"
+    "${LAMINAR_SDK_ROOT}/include"
+    "${LAMINAR_SDK_ROOT}/src"
+    "${LAMINAR_SHADER_DIRECTORY}"
     "${FFX_ROOT}/backend/dx12"
     "${FFX_ROOT}/framegeneration/fsr3/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/compat")
 target_compile_definitions(ResolveOpticalFlow PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 target_compile_options(ResolveOpticalFlow PRIVATE /utf-8 /EHsc)
-target_link_libraries(ResolveOpticalFlow PUBLIC CUDA::cuda_driver d3d12 dxgi)
+target_link_libraries(ResolveOpticalFlow PUBLIC CUDA::cuda_driver d3d12 d3d11 dxgi)
 set_target_properties(ResolveOpticalFlow PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 set(OFX_SUPPORT_SOURCES
@@ -133,12 +199,6 @@ set(OFX_SUPPORT_SOURCES
     "${OFX_SUPPORT_LIBRARY_DIR}/ofxsProperty.cpp"
     "${OFX_SUPPORT_LIBRARY_DIR}/ofxsPropertyValidation.cpp"
 )
-
-get_filename_component(_shader_compiler_directory "${DXC_PATH}" DIRECTORY)
-set(FXC_PATH "${_shader_compiler_directory}/fxc.exe" CACHE FILEPATH "FXC compiler for precompiled shaders")
-if(NOT EXISTS "${FXC_PATH}")
-    message(FATAL_ERROR "Set FXC_PATH to the Windows SDK fxc.exe for shader compilation")
-endif()
 
 set(TEMPORAL_SHADER_DIRECTORY "${CMAKE_BINARY_DIR}/TemporalShaders")
 add_custom_command(
@@ -165,6 +225,7 @@ set(NEURAL_SHADER_HEADERS
     "${NEURAL_SHADER_DIRECTORY}/Neural_HashBufferReduce.h"
     "${NEURAL_SHADER_DIRECTORY}/Neural_PackProxyToLinearRgba8.h"
     "${NEURAL_SHADER_DIRECTORY}/Neural_DensifyNvofToMotion.h"
+    "${NEURAL_SHADER_DIRECTORY}/Neural_CopyMotionTexToBuffer.h"
     "${NEURAL_SHADER_DIRECTORY}/Neural_PrepareTemporalInput.h"
 )
 add_custom_command(
@@ -283,6 +344,7 @@ add_executable(ResolveDlss5CoreTests
     tests/CoreTests.cpp
     tests/ParallelColorTests.cpp
     src/ColorPipeline.cpp
+    src/FrameGuidanceCache.cpp
     src/TimelineProcessor.cpp
 )
 target_include_directories(ResolveDlss5CoreTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -326,7 +388,7 @@ if(RESOLVE_DLSS5_BUILD_SMOKE_TEST)
     if(MSVC)
         target_compile_options(ResolveDlss5RuntimeSmoke PRIVATE /W4 /permissive- /EHsc /utf-8)
     endif()
-    target_link_libraries(ResolveDlss5RuntimeSmoke PRIVATE d3d12 dxgi version "${DLSS_SDK_ROOT}/lib/Windows_x86_64/x64/nvsdk_ngx_s.lib")
+    target_link_libraries(ResolveDlss5RuntimeSmoke PRIVATE ResolveOpticalFlow d3d12 dxgi version "${DLSS_SDK_ROOT}/lib/Windows_x86_64/x64/nvsdk_ngx_s.lib")
     set_target_properties(ResolveDlss5RuntimeSmoke PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     copy_runtime_for_target(ResolveDlss5RuntimeSmoke)
     add_test(NAME ResolveDlss5.Feature18RuntimeSmoke COMMAND ResolveDlss5RuntimeSmoke)
@@ -334,35 +396,36 @@ if(RESOLVE_DLSS5_BUILD_SMOKE_TEST)
 endif()
 
 # 4. Timeline Smoke
-add_executable(ResolveDlss5TimelineSmoke tests/TimelineSmoke.cpp src/TimelineProcessor.cpp ${RUNTIME_CORE_SOURCES})
+add_executable(ResolveDlss5TimelineSmoke tests/TimelineSmoke.cpp src/FrameGuidanceCache.cpp src/TimelineProcessor.cpp ${RUNTIME_CORE_SOURCES})
 add_dependencies(ResolveDlss5TimelineSmoke CompileNeuralShaders)
 target_include_directories(ResolveDlss5TimelineSmoke PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${NEURAL_SHADER_DIRECTORY}"
     "${DLSS_SDK_ROOT}/include")
 target_compile_definitions(ResolveDlss5TimelineSmoke PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-target_link_libraries(ResolveDlss5TimelineSmoke PRIVATE d3d12 dxgi version "${DLSS_SDK_ROOT}/lib/Windows_x86_64/x64/nvsdk_ngx_s.lib")
+target_link_libraries(ResolveDlss5TimelineSmoke PRIVATE ResolveOpticalFlow d3d12 dxgi version "${DLSS_SDK_ROOT}/lib/Windows_x86_64/x64/nvsdk_ngx_s.lib")
 set_target_properties(ResolveDlss5TimelineSmoke PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 copy_runtime_for_target(ResolveDlss5TimelineSmoke)
 add_test(NAME ResolveDlss5.TimelineRuntimeSmoke COMMAND ResolveDlss5TimelineSmoke)
 set_tests_properties(ResolveDlss5.TimelineRuntimeSmoke PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
 
-# 5. GPU Contracts (includes GPU vs CPU parity, Scale, Presets, Pass Cache, CUDA-D3D12 Bridge)
-add_executable(ResolveDlss5GpuContracts tests/GpuContracts.cpp src/CudaD3D12Bridge.cpp ${RUNTIME_CORE_SOURCES})
-add_dependencies(ResolveDlss5GpuContracts CompileNeuralShaders)
+# 5. GPU Contracts (includes GPU vs CPU parity, Scale, Presets, Pass Cache, CUDA-D3D12 Bridge, Laminar + GPU AF)
+add_executable(ResolveDlss5GpuContracts tests/GpuContracts.cpp src/CudaD3D12Bridge.cpp src/TemporalGpu.cpp ${RUNTIME_CORE_SOURCES})
+add_dependencies(ResolveDlss5GpuContracts CompileNeuralShaders CompileTemporalShaders)
 target_include_directories(ResolveDlss5GpuContracts PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${NEURAL_SHADER_DIRECTORY}"
+    "${TEMPORAL_SHADER_DIRECTORY}"
     "${DLSS_SDK_ROOT}/include")
 target_compile_definitions(ResolveDlss5GpuContracts PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-target_link_libraries(ResolveDlss5GpuContracts PRIVATE ResolveOpticalFlow CUDA::cuda_driver d3d12 dxgi version "${DLSS_SDK_ROOT}/lib/Windows_x86_64/x64/nvsdk_ngx_s.lib")
+target_link_libraries(ResolveDlss5GpuContracts PRIVATE ResolveOpticalFlow CUDA::cuda_driver d3d12 dxgi d3dcompiler version "${DLSS_SDK_ROOT}/lib/Windows_x86_64/x64/nvsdk_ngx_s.lib")
 set_target_properties(ResolveDlss5GpuContracts PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 copy_runtime_for_target(ResolveDlss5GpuContracts)
 add_test(NAME ResolveDlss5.GpuContracts COMMAND ResolveDlss5GpuContracts)
 set_tests_properties(ResolveDlss5.GpuContracts PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
 
 # 6. Optical Flow Smoke
-add_executable(ResolveDlss5OpticalFlowSmoke tests/OpticalFlowSmoke.cpp src/TimelineProcessor.cpp ${RUNTIME_CORE_SOURCES})
+add_executable(ResolveDlss5OpticalFlowSmoke tests/OpticalFlowSmoke.cpp src/FrameGuidanceCache.cpp src/TimelineProcessor.cpp ${RUNTIME_CORE_SOURCES})
 add_dependencies(ResolveDlss5OpticalFlowSmoke CompileNeuralShaders)
 target_include_directories(ResolveDlss5OpticalFlowSmoke PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"

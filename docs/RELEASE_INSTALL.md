@@ -1,4 +1,4 @@
-Resolve DLSS5 Neural Filter 0.5.0 — 安装与卸载说明
+﻿Resolve DLSS5 Neural Filter 0.6.0 — 安装与卸载说明
 ================================================
 
 开始前请先完全关闭 DaVinci Resolve（Resolve.exe）。
@@ -29,14 +29,17 @@ Resolve DLSS5 Neural Filter 0.5.0 — 安装与卸载说明
       LICENSE
       THIRD_PARTY_NOTICES.md
       package.json
-      licenses\
+      licenses\                    （含 OFX、NVIDIA、AMD 与 Laminar MPL-2.0 许可文本）
       Win64\
-        ResolveDlss5.ofx
+        ResolveDlss5.ofx           （已直接内置 Project Laminar v0.5.0 光流引擎）
         runtime\nvngx_dlssnr.dll   （内置 310.9.16.0 社区兼容运行库）
 
 ------------------------------------------------
 注意事项与进阶操作
 ------------------------------------------------
+- 内置光流无需额外 DLL：
+  Project Laminar v0.5.0（Laminar DIS++ / Laminar CPM-LK）及其 19 个计算着色器已直接静态编译进
+  ResolveDlss5.ofx 本体，除 runtime\nvngx_dlssnr.dll 外无需安装或附带任何其他 DLL。
 - 请保持 ResolveDlss5.ofx.bundle 内部结构完整，不要把 nvngx_dlssnr.dll 移入 Resolve 安装目录。
 - 切换自定义 / RTX 50 原版运行库：
   可将其他兼容版本的 nvngx_dlssnr.dll 直接拖到 Install.cmd 图标上自动校验安装，
@@ -49,7 +52,7 @@ Resolve DLSS5 Neural Filter 0.5.0 — 安装与卸载说明
   运行日志位于 %LOCALAPPDATA%\ResolveDlss5\ResolveDlss5.log。
 
 ================================================
-English Summary
+English Summary (v0.6.0)
 ================================================
 Close DaVinci Resolve completely before installing or uninstalling.
 - One-Click (Recommended): Extract the entire archive and double-click Install.cmd
@@ -58,6 +61,9 @@ Close DaVinci Resolve completely before installing or uninstalling.
   Double-click Uninstall.cmd to cleanly remove ResolveDlss5.ofx.bundle.
 - Manual Install: Copy the entire extracted "ResolveDlss5.ofx.bundle" folder into:
   C:\Program Files\Common Files\OFX\Plugins\
+- Built-in Laminar v0.5.0 Optical Flow: Project Laminar v0.5.0 (DIS++ / CPM-LK and all 19 SM 5.0
+  compute shaders) is compiled directly into ResolveDlss5.ofx — no extra DLL is needed beyond
+  runtime\nvngx_dlssnr.dll.
 - Custom / RTX 50 NVIDIA original runtime: Drag a compatible nvngx_dlssnr.dll onto Install.cmd,
   or replace ResolveDlss5.ofx.bundle\Contents\Win64\runtime\nvngx_dlssnr.dll after copying.
 - Rollback: Close Resolve and run in Administrator PowerShell:

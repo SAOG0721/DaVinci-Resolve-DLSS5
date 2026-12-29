@@ -6,11 +6,13 @@
 
 #include <cuda.h>
 
+#include "AntiFlicker.h"
 #include "ColorPipeline.h"
 #include "CudaD3D12Bridge.h"
 #include "Feature18Runtime.h"
-#include "OpticalFlow.h"
 #include "GpuResourcePool.h"
+#include "OpticalFlow.h"
+#include "TemporalGpu.h"
 using namespace resolve_dlss5;
 using Microsoft::WRL::ComPtr;
 void require(bool x, const char* message) {
@@ -253,13 +255,320 @@ int main() try {
             else
                 require(std::isfinite(cudaOut[i]), "CUDA bridge output nonfinite");
         }
+
+        // --- v0.6.0 GPU Contracts ---
+        // 5. Zero-copy Laminar DIS++ & CPM-LK + sequential reuse + seek + GPU TemporalGpu
+        //    (via CopyMotionTexToBuffer) + Pass-Suffix Cache hit WITH GPU Anti-flicker active!
+        {
+            std::vector<float> refHost = input;
+            for (size_t i = 0; i < refHost.size(); i += 4) {
+                refHost[i] = std::clamp(refHost[i] * 0.95f + 0.02f, 0.0f, 1.0f);
+            }
+            CUdeviceptr dRef = 0;
+            require(cuMemAlloc(&dRef, bytes) == CUDA_SUCCESS &&
+                        cuMemcpyHtoDAsync(dRef, refHost.data(), bytes, stream) == CUDA_SUCCESS,
+                    "CUDA ref alloc/upload failed");
+
+            require(rt.resourcePool() != nullptr, "Feature18Runtime::resourcePool() must be non-null");
+            auto temporalGpu =
+                std::make_shared<TemporalGpu>(rt.deviceForPostprocessing(), rt.resourcePool());
+            AntiFlickerSettings afSet;
+            afSet.mode = AntiFlickerMode::FlowPlus;
+            afSet.strength = 0.85f;
+            afSet.responseSeconds = 0.08f;
+
+            auto makeGpuTemp = [&](bool continuous, bool reuseDelta) {
+                GpuTemporalInput gt{};
+                gt.enabled = true;
+                gt.isFlowPlus = true;
+                gt.needsMotion = true;
+                gt.reuseLastDelta = reuseDelta;
+                const float wt = continuous ? std::exp(-1.0f / 24.0f / afSet.responseSeconds) : 0.0f;
+                gt.recordCallback = [temporalGpu, w, h, afSet, wt, continuous](
+                                        ID3D12GraphicsCommandList* cmd, ID3D12Resource* cur,
+                                        ID3D12Resource* guide, ID3D12Resource* mot,
+                                        ID3D12Resource* outBuf, ID3D12Fence* f, std::uint64_t fv) {
+                    temporalGpu->recordGpu(cmd, w, h, afSet, cur, guide, mot, outBuf, wt,
+                                           1.0 / 24.0, !continuous, f, fv);
+                };
+                return gt;
+            };
+
+            Feature18Settings lamS;
+            lamS.inferenceScalePercent = 75;
+            lamS.detail.midtone = 1.15f;
+            lamS.detail.chromaProtection = 0.4f;
+
+            // Frame 20: Laminar DIS++ Quality (cold start) + Flow+ AF
+            GpuFrameCacheKey lamKey{};
+            lamKey.valid = true;
+            lamKey.time = 20.0;
+            lamKey.uniqueId = "lam20";
+            lamKey.width = w;
+            lamKey.height = h;
+            lamKey.flowMethod = static_cast<int>(FlowMethod::LaminarDis);
+            lamKey.flowQuality = 2;
+            lamKey.hasRef = false;
+            CudaBridgeNvofRequest lam0{};
+            lam0.enabled = true;
+            lam0.method = FlowMethod::LaminarDis;
+            lam0.laminarQuality = 2;
+            lam0.hasPrevFrame = false;
+            lam0.time = 20.0;
+            lam0.frameStep = 1.0;
+            auto gt0 = makeGpuTemp(false, false);
+            require(bridge.process(rt, stream, dRef, w * 16, dDst, w * 16, w, h, lamS, postOpts,
+                                   true, nullptr, nullptr, nullptr, &lam0, &gt0, &lamKey),
+                    bridge.lastError().c_str());
+            require(bridge.canReusePrevProxy(21.0, 1.0, w, h, lamS, false, FlowMethod::LaminarDis,
+                                             2),
+                    "Laminar DIS++ must advertise sequential prevProxy reuse");
+            require(!bridge.canReusePrevProxy(21.0, 1.0, w, h, lamS, false,
+                                              FlowMethod::LaminarCpmLk, 2),
+                    "Switching Laminar DIS++ -> CPM-LK must invalidate prevProxy reuse");
+            require(!bridge.canReusePrevProxy(21.0, 1.0, w, h, lamS, false, FlowMethod::LaminarDis,
+                                              0),
+                    "Changing Laminar quality must invalidate prevProxy reuse");
+
+            // Frame 21: Sequential Laminar DIS++ (reuses prev frame in Laminar!) + Flow+ AF
+            lamKey.time = 21.0;
+            lamKey.uniqueId = "lam21";
+            lamKey.hasRef = true;
+            CudaBridgeNvofRequest lam1 = lam0;
+            lam1.hasPrevFrame = true;
+            lam1.time = 21.0;
+            auto gt1 = makeGpuTemp(true, false);
+            RuntimeTimings lamT1;
+            require(bridge.process(rt, stream, dSrc, w * 16, dDst, w * 16, w, h, lamS, postOpts,
+                                   false, nullptr, nullptr, &lamT1, &lam1, &gt1, &lamKey),
+                    bridge.lastError().c_str());
+            require(!lamT1.passCacheHit && lamT1.passesExecuted == 1,
+                    "Sequential Laminar frame 21 must execute Pass 1");
+            std::vector<float> f21First(input.size()), f21Repeat(input.size()),
+                f21Tweaked(input.size());
+            require(cuMemcpyDtoHAsync(f21First.data(), dDst, bytes, stream) == CUDA_SUCCESS &&
+                        cuStreamSynchronize(stream) == CUDA_SUCCESS,
+                    "Laminar frame 21 readback failed");
+
+            // Frame 21 repeated identical render: reuseLastDelta -> bit-exact match + cache hit!
+            auto gtRepeat = makeGpuTemp(true, true);
+            RuntimeTimings lamTRepeat;
+            require(bridge.process(rt, stream, dSrc, w * 16, dDst, w * 16, w, h, lamS, postOpts,
+                                   false, nullptr, nullptr, &lamTRepeat, &lam1, &gtRepeat, &lamKey),
+                    bridge.lastError().c_str());
+            require(lamTRepeat.passCacheHit && lamTRepeat.passesExecuted == 0,
+                    "Repeated frame 21 with GPU AF must hit Pass-Suffix Cache");
+            require(cuMemcpyDtoHAsync(f21Repeat.data(), dDst, bytes, stream) == CUDA_SUCCESS &&
+                        cuStreamSynchronize(stream) == CUDA_SUCCESS,
+                    "Laminar repeat readback failed");
+            require(f21Repeat == f21First,
+                    "Repeated identical render with GPU AF must be bit-exact (no double EMA)");
+
+            // Frame 21 detail tweak WITH GPU AF active: Pass-Suffix Cache hit (0 NGX calls) + cold AF
+            lamS.detail.strength = 0.45f;
+            auto gtTweak = makeGpuTemp(false, false);
+            RuntimeTimings lamTTweak;
+            require(rt.canHitGpuPassCache(lamKey, lamS, false),
+                    "GPU Pass-Suffix Cache must hit on detail tweak with AF active");
+            require(bridge.process(rt, stream, dSrc, w * 16, dDst, w * 16, w, h, lamS, postOpts,
+                                   false, nullptr, nullptr, &lamTTweak, &lam1, &gtTweak, &lamKey),
+                    bridge.lastError().c_str());
+            require(lamTTweak.passCacheHit && lamTTweak.passesExecuted == 0,
+                    "Detail tweak with GPU AF active must skip NGX passes via cache hit");
+            require(cuMemcpyDtoHAsync(f21Tweaked.data(), dDst, bytes, stream) == CUDA_SUCCESS &&
+                        cuStreamSynchronize(stream) == CUDA_SUCCESS,
+                    "Laminar tweak readback failed");
+            for (size_t i = 0; i < f21Tweaked.size(); ++i) {
+                if (i % 4 == 3)
+                    require(f21Tweaked[i] == input[i], "Laminar+AF tweak altered alpha");
+                else
+                    require(std::isfinite(f21Tweaked[i]), "Laminar+AF tweak nonfinite");
+            }
+
+            // Frame 50: Seek with Laminar CPM-LK Quality + refPtr + Flow+ AF
+            lamS.detail.strength = 1.0f;
+            lamKey.time = 50.0;
+            lamKey.uniqueId = "cpm50";
+            lamKey.flowMethod = static_cast<int>(FlowMethod::LaminarCpmLk);
+            lamKey.flowQuality = 2;
+            lamKey.hasRef = true;
+            CudaBridgeNvofRequest cpmSeek{};
+            cpmSeek.enabled = true;
+            cpmSeek.method = FlowMethod::LaminarCpmLk;
+            cpmSeek.laminarQuality = 2;
+            cpmSeek.refPtr = dRef;
+            cpmSeek.refRowBytes = w * 16;
+            cpmSeek.hasPrevFrame = true;
+            cpmSeek.time = 50.0;
+            cpmSeek.frameStep = 1.0;
+            auto gtSeek = makeGpuTemp(false, false);
+            require(bridge.process(rt, stream, dSrc, w * 16, dDst, w * 16, w, h, lamS, postOpts,
+                                   true, nullptr, nullptr, nullptr, &cpmSeek, &gtSeek, &lamKey),
+                    bridge.lastError().c_str());
+            require(cuMemcpyDtoHAsync(cudaOut.data(), dDst, bytes, stream) == CUDA_SUCCESS &&
+                        cuStreamSynchronize(stream) == CUDA_SUCCESS,
+                    "Laminar CPM-LK seek readback failed");
+            for (size_t i = 0; i < cudaOut.size(); ++i) {
+                if (i % 4 == 3)
+                    require(cudaOut[i] == input[i], "Laminar CPM-LK altered alpha");
+                else
+                    require(std::isfinite(cudaOut[i]), "Laminar CPM-LK output nonfinite");
+            }
+            cuMemFree(dRef);
+        }
+
+        // 6. HDR Scheme B GPU <-> CPU parity (100% direct composite & 75% scaled Catmull-Rom)
+        {
+            std::vector<float> pqInput(input.size());
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const size_t i = (static_cast<size_t>(y) * w + x) * 4;
+                    pqInput[i + 0] = 0.20f + 0.55f * (static_cast<float>(x) / (w - 1));
+                    pqInput[i + 1] = 0.15f + 0.60f * (static_cast<float>(y) / (h - 1));
+                    pqInput[i + 2] = 0.25f + 0.40f * std::sin(x * 0.09f) * 0.5f + 0.2f;
+                    pqInput[i + 3] = (x % 5 == 0) ? 0.5f : 1.0f;
+                }
+            Feature18Settings hdrS;
+            hdrS.inputEncoding = InputEncoding::Pq;
+            hdrS.inferenceScalePercent = 100;
+            hdrS.hdrTransferStrength = 0.85f;
+            hdrS.detail.strength = 0.9f;
+            hdrS.detail.midtone = 1.15f;
+            hdrS.detail.chromaProtection = 0.35f;
+            hdrS.detail.darkProtection = 0.5f;
+            hdrS.detail.highlightProtection = 0.75f;
+            hdrS.detail.compression = 0.15f;
+            hdrS.detail.lowFrequency = 1.15f;
+            hdrS.detail.highFrequency = 0.9f;
+
+            // Remove temporary probe and measure distribution of GPU<->CPU parity on HDR PQ
+            std::vector<float> rawProxy(pqInput.size()), gpuOut100(pqInput.size()),
+                cpuRef100(pqInput.size()), gpuOut75(pqInput.size());
+            Feature18Runtime hdrRt;
+            require(hdrRt.process(pqInput.data(), w * 16, rawProxy.data(), w * 16, w, h, hdrS, true,
+                                  true),
+                    hdrRt.lastError().c_str());
+            // Same frame hits Pass-Suffix Cache so GPU composite uses the exact same NGX output!
+            require(hdrRt.process(pqInput.data(), w * 16, gpuOut100.data(), w * 16, w, h, hdrS,
+                                  false, false),
+                    hdrRt.lastError().c_str());
+            compositeProxyFrame(pqInput, rawProxy, w, h, hdrS, cpuRef100);
+            size_t gt1e4 = 0, gt1e3 = 0, totalCh = 0;
+            double sumAbs = 0.0;
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const size_t b = (static_cast<size_t>(y) * w + x) * 4;
+                    require(gpuOut100[b + 3] == pqInput[b + 3],
+                            "HDR 100% direct composite altered alpha");
+                    for (int c = 0; c < 3; ++c) {
+                        require(std::isfinite(gpuOut100[b + c]),
+                                "HDR 100% direct composite nonfinite");
+                        const float d = std::abs(gpuOut100[b + c] - cpuRef100[b + c]);
+                        sumAbs += d;
+                        ++totalCh;
+                        if (d > 1e-4f) ++gt1e4;
+                        if (d > 1e-3f) ++gt1e3;
+                    }
+                }
+            const double meanAbs = sumAbs / std::max<size_t>(totalCh, 1);
+            // Continuous PQ ramp spans 8-bit x.5 tie-break cliffs between FP32 GPU & FP64 CPU PQ;
+            // mean absolute error must stay tiny (< 1e-4) and >99.8% of channels within 1e-3.
+            require(meanAbs < 1e-4, "HDR Scheme B 100% GPU<->CPU mean diff too large");
+            require(gt1e3 * 500 < totalCh, "HDR Scheme B 100% GPU<->CPU >0.2% channels exceeded 1e-3");
+
+            // Exact-level HDR LinearScRgb 100% GPU<->CPU parity (no FP32/FP64 PQ tie-break):
+            // verify tight worst-case max abs diff < 1e-3 across every single pixel!
+            Feature18Settings linHdrS = hdrS;
+            linHdrS.inputEncoding = InputEncoding::LinearScRgb;
+            std::vector<float> linInput(pqInput.size());
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const size_t b = (static_cast<size_t>(y) * w + x) * 4;
+                    // Choose decoded integer proxy levels so GPU & CPU quantize identically
+                    const int qR = 30 + (x * 180 / w);
+                    const int qG = 25 + (y * 190 / h);
+                    const int qB = 40 + ((x + y) * 140 / (w + h));
+                    const Rgb dec = decodeNeuralProxy({qR / 255.0f, qG / 255.0f, qB / 255.0f}, linHdrS);
+                    linInput[b + 0] = dec[0];
+                    linInput[b + 1] = dec[1];
+                    linInput[b + 2] = dec[2];
+                    linInput[b + 3] = 1.0f;
+                }
+            std::vector<float> linProxy(linInput.size()), linGpu(linInput.size()),
+                linCpu(linInput.size());
+            require(hdrRt.process(linInput.data(), w * 16, linProxy.data(), w * 16, w, h, linHdrS,
+                                  true, true),
+                    hdrRt.lastError().c_str());
+            require(hdrRt.process(linInput.data(), w * 16, linGpu.data(), w * 16, w, h, linHdrS,
+                                  false, false),
+                    hdrRt.lastError().c_str());
+            compositeProxyFrame(linInput, linProxy, w, h, linHdrS, linCpu);
+            float maxLinDiff = 0.0f;
+            for (size_t i = 0; i < linInput.size(); ++i) {
+                if (i % 4 == 3)
+                    require(linGpu[i] == linInput[i], "HDR LinearScRgb alpha altered");
+                else {
+                    require(std::isfinite(linGpu[i]), "HDR LinearScRgb nonfinite");
+                    maxLinDiff = std::max(maxLinDiff, std::abs(linGpu[i] - linCpu[i]));
+                }
+            }
+            require(maxLinDiff < 1e-3f,
+                    ("HDR Scheme B 100% LinearScRgb GPU<->CPU max diff exceeded 1e-3: " +
+                     std::to_string(maxLinDiff))
+                        .c_str());
+
+            // 75% scaled Catmull-Rom anti-ringing HDR PQ path (in-gamut PQ + arbitrary PQ)
+            hdrS.inferenceScalePercent = 75;
+            std::vector<float> inGamutPq(pqInput.size()), gpuOut75InGamut(pqInput.size());
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const size_t b = (static_cast<size_t>(y) * w + x) * 4;
+                    const int qR = 30 + (x * 180 / w);
+                    const int qG = 25 + (y * 190 / h);
+                    const int qB = 40 + ((x + y) * 140 / (w + h));
+                    const Rgb dec = decodeNeuralProxy({qR / 255.0f, qG / 255.0f, qB / 255.0f}, hdrS);
+                    inGamutPq[b + 0] = dec[0];
+                    inGamutPq[b + 1] = dec[1];
+                    inGamutPq[b + 2] = dec[2];
+                    inGamutPq[b + 3] = (x % 5 == 0) ? 0.5f : 1.0f;
+                }
+            require(hdrRt.process(inGamutPq.data(), w * 16, gpuOut75InGamut.data(), w * 16, w, h,
+                                  hdrS, true, false),
+                    hdrRt.lastError().c_str());
+            for (size_t i = 0; i < inGamutPq.size(); ++i) {
+                if (i % 4 == 3) {
+                    require(gpuOut75InGamut[i] == inGamutPq[i],
+                            "HDR 75% scaled in-gamut composite altered alpha");
+                } else {
+                    require(std::isfinite(gpuOut75InGamut[i]) && gpuOut75InGamut[i] >= 0.0f &&
+                                gpuOut75InGamut[i] <= 1.05f,
+                            "HDR 75% scaled in-gamut PQ composite out of [0, 1.05]");
+                }
+            }
+            require(hdrRt.process(pqInput.data(), w * 16, gpuOut75.data(), w * 16, w, h, hdrS, true,
+                                  false),
+                    hdrRt.lastError().c_str());
+            for (size_t i = 0; i < pqInput.size(); ++i) {
+                if (i % 4 == 3) {
+                    require(gpuOut75[i] == pqInput[i], "HDR 75% scaled composite altered alpha");
+                } else {
+                    require(std::isfinite(gpuOut75[i]) && gpuOut75[i] >= -1.0f &&
+                                gpuOut75[i] <= 1.05f,
+                            "HDR 75% scaled PQ composite out of signed PQ range [-1, 1.05]");
+                }
+            }
+            std::cout << "HDR Scheme B GPU<->CPU parity passed (PQ 100% mean_abs=" << meanAbs
+                      << ", LinearScRgb 100% max_diff=" << maxLinDiff
+                      << ", 75% scaled Catmull-Rom valid)\n";
+        }
+
         gpuFlow.reset();
         bridge.reset();
         cuMemFree(dDst);
         cuMemFree(dSrc);
         cuStreamDestroy(stream);
         cuCtxDestroy(cuCtx);
-        std::cout << "CUDA-D3D12 bridge + Pass-Suffix Cache + Scale + ModelPreset contracts passed (DLL="
+        std::cout << "CUDA-D3D12 bridge + Laminar + AF Cache + HDR Scheme B contracts passed (DLL="
                   << rt.snippetVersion() << ")\n";
     }
 

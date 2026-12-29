@@ -10,13 +10,15 @@ struct ID3D12GraphicsCommandList;
 struct ID3D12Resource;
 struct ID3D12Fence;
 namespace resolve_dlss5 {
+class GpuResourcePool;
 struct AntiFlickerSettings;
 struct TemporalGpuResult {
     std::uint64_t accepted = 0, rejected = 0, bytes = 0;
 };
 class TemporalGpu {
    public:
-    explicit TemporalGpu(ID3D12Device*);
+    explicit TemporalGpu(ID3D12Device* device,
+                         std::shared_ptr<GpuResourcePool> sharedPool = nullptr);
     ~TemporalGpu();
     ID3D12Device* device() const;
     TemporalGpuResult process(int width, int height, const Feature18Settings&,

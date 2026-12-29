@@ -43,14 +43,20 @@ int main() try {
     }
     // Independent published transfer-function anchor points, not a test copy
     // of production equations. ST 2084: 100 nits -> 0.5080784, 1000 -> .7518271.
+    // v0.6.0 HDR Scheme B: EncodeSrgbScalar(log(1 + nits/203) / log(1 + 1000/203)).
+    auto encodeSrgbScalar = [](float v) {
+        v = std::clamp(v, 0.0f, 1.0f);
+        return v <= 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+    };
     Feature18Settings pq;
     pq.inputEncoding = InputEncoding::Pq;
     for (auto pair : {std::pair{.5080784f, 100.f}, std::pair{.7518271f, 1000.f}}) {
         Rgb proxy = encodeNeuralProxy({pair.first, pair.first, pair.first}, pq);
-        const float expected = .94f * std::asinh(pair.second / 203) / std::asinh(1000.f / 203);
-        close(proxy[0], expected, 2e-5f, "PQ physical anchor");
+        const float expected = encodeSrgbScalar(std::log(1.0f + pair.second / 203.0f) /
+                                                std::log(1.0f + 1000.0f / 203.0f));
+        close(proxy[0], expected, 2e-5f, "PQ physical anchor (HDR Scheme B)");
         Rgb restored = decodeNeuralProxy(proxy, pq);
-        close(restored[0], pair.first, 2e-5f, "PQ inverse anchor");
+        close(restored[0], pair.first, 2e-5f, "PQ inverse anchor (HDR Scheme B)");
     }
     Feature18Settings hlg;
     hlg.inputEncoding = InputEncoding::Hlg;
@@ -262,6 +268,46 @@ int main() try {
         require(w50 == 1920 && h50 == 1080, "50% of 4K must be 1920x1080");
         auto [wMin, hMin] = computeInferenceExtent(320, 180, 25);
         require(wMin == 256 && hMin == 144, "Minimum inference extent floor must be 256x144");
+    }
+
+    // --- v0.6.0 Magpie 0.7.2 & HDR Scheme B contracts ---
+    {
+        // 15-pow trap fix: strength != 1 with neutral Oklab controls must scale residual linearly
+        // and bypass Oklab roundtrip entirely.
+        DetailSettings strOnly;
+        strOnly.strength = 0.6f;
+        const Rgb o{0.23f, 0.51f, 0.77f};
+        const Rgb n{0.43f, 0.31f, 0.92f};
+        const Rgb c = controlProxy(o, n, strOnly);
+        for (int k = 0; k < 3; ++k) {
+            const float expected = o[k] + (n[k] - o[k]) * 0.6f;
+            close(c[k], expected, 1e-6f, "15-pow strength-only bypass must be linear and exact");
+        }
+
+        // HDR encodeTemporalGuide: x / (1 + |x|) in linear white-normalized space
+        Feature18Settings linHdr;
+        linHdr.inputEncoding = InputEncoding::LinearScRgb;
+        const Rgb gZero = encodeTemporalGuide({0.0f, 0.0f, 0.0f}, linHdr);
+        const Rgb gWhite = encodeTemporalGuide({1.0f, 1.0f, 1.0f}, linHdr);
+        const Rgb gSuper = encodeTemporalGuide({4.0f, 9.0f, 19.0f}, linHdr);
+        close(gZero[0], 0.0f, 1e-6f, "HDR temporal guide black");
+        close(gWhite[0], 0.5f, 1e-6f, "HDR temporal guide diffuse white");
+        close(gSuper[0], 0.8f, 1e-6f, "HDR temporal guide 4x superwhite");
+        close(gSuper[1], 0.9f, 1e-6f, "HDR temporal guide 9x superwhite");
+        close(gSuper[2], 0.95f, 1e-6f, "HDR temporal guide 19x superwhite");
+        for (auto enc : {InputEncoding::Pq, InputEncoding::Hlg, InputEncoding::LinearRec2020}) {
+            Feature18Settings hs;
+            hs.inputEncoding = enc;
+            const Rgb g = encodeTemporalGuide({0.5f, 0.75f, 1.0f}, hs);
+            for (float v : g)
+                require(std::isfinite(v) && v >= 0.0f && v <= 1.0f,
+                        "HDR temporal guide must stay finite in [0,1]");
+        }
+        Feature18Settings sdr;
+        sdr.inputEncoding = InputEncoding::SdrSrgb;
+        require(encodeTemporalGuide({0.25f, 0.5f, 0.75f}, sdr) ==
+                    encodeNeuralProxy({0.25f, 0.5f, 0.75f}, sdr),
+                "SDR temporal guide must match encodeNeuralProxy");
     }
 
     std::cout << "Core color/control contracts passed; gray_axis_max_jump=" << maxJump << '\n';
