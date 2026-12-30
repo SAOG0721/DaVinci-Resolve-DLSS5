@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -71,12 +72,13 @@ struct TemporalGpu::Impl {
         if (event) CloseHandle(event);
     }
     bool complete() const {
-        return !pending || fence->GetCompletedValue() >= pending ||
+        if (!pending || !fence) return true;
+        const auto done = fence->GetCompletedValue();
+        return done == std::numeric_limits<std::uint64_t>::max() || done >= pending ||
                FAILED(device->GetDeviceRemovedReason());
     }
-    void init(ID3D12Device* d, std::shared_ptr<GpuResourcePool> sharedPool) {
-        device = d;
-        pool = sharedPool ? std::move(sharedPool) : poolFor(d);
+    void ensureCpuQueue() {
+        if (queue && allocator && list && fence && event) return;
         D3D12_COMMAND_QUEUE_DESC desc{};
         desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
         check(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)), "AF queue");
@@ -88,6 +90,10 @@ struct TemporalGpu::Impl {
         check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "AF fence");
         event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!event) throw std::runtime_error("AF fence event creation failed");
+    }
+    void init(ID3D12Device* d, std::shared_ptr<GpuResourcePool> sharedPool) {
+        device = d;
+        pool = sharedPool ? std::move(sharedPool) : poolFor(d);
         std::array<D3D12_ROOT_PARAMETER, 13> parameters{};
         for (int i = 0; i < 7; ++i) {
             parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -119,33 +125,52 @@ struct TemporalGpu::Impl {
         compile(kTemporalreduceBytecode, sizeof(kTemporalreduceBytecode), reduce);
     }
     void allocateGpuOnly(int w, int h, bool lowMode) {
-        if (width == w && height == h && (!lowMode || lowAllocated) && histories[0].get() &&
-            guides[0].get() && dummyMotion.get()) {
+        if (width == w && height == h && (!lowMode || lowAllocated) && gpuOnlyAllocated &&
+            histories[0].get() && guides[0].get() && dummyMotion.get()) {
             return;
         }
+        // Release all CPU-path and prior GPU-path leases before allocating new ones so
+        // switching CPU -> GPU does not leak 474+ MiB of CPU upload/readback buffers.
+        current = {};
+        guide = {};
+        motion = {};
+        output = {};
+        readback = {};
         histories = {};
         guides = {};
         low = {};
         lowGuide = {};
         dummyMotion = {};
+        width = 0;
+        height = 0;
+        index = 0;
+        lowAllocated = false;
+        gpuOnlyAllocated = false;
+
         const auto count = static_cast<std::uint64_t>(w) * h;
         auto acquire = [&](std::uint64_t bytes, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state,
                            bool writable = false) {
             return pool->acquire(buffer(bytes, writable), heap, D3D12_HEAP_FLAG_NONE, state);
         };
+        std::array<GpuResourcePool::Lease, 2> newHistories, newGuides;
         for (int i = 0; i < 2; ++i) {
-            histories[i] = acquire(count * 16, D3D12_HEAP_TYPE_DEFAULT,
+            newHistories[i] = acquire(count * 16, D3D12_HEAP_TYPE_DEFAULT,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+            newGuides[i] = acquire(count * 4, D3D12_HEAP_TYPE_DEFAULT,
                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
-            guides[i] = acquire(count * 4, D3D12_HEAP_TYPE_DEFAULT,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
         }
         const auto lc = lowMode ? static_cast<std::uint64_t>((w + 1) / 2) * ((h + 1) / 2) : 1;
-        low = acquire(lc * 16, D3D12_HEAP_TYPE_DEFAULT,
-                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
-        lowGuide = acquire(lc * 16, D3D12_HEAP_TYPE_DEFAULT,
-                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
-        dummyMotion = acquire(64, D3D12_HEAP_TYPE_DEFAULT,
+        auto newLow = acquire(lc * 16, D3D12_HEAP_TYPE_DEFAULT,
                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+        auto newLowGuide = acquire(lc * 16, D3D12_HEAP_TYPE_DEFAULT,
+                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+        auto newDummyMotion = acquire(64, D3D12_HEAP_TYPE_DEFAULT,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+        histories = std::move(newHistories);
+        guides = std::move(newGuides);
+        low = std::move(newLow);
+        lowGuide = std::move(newLowGuide);
+        dummyMotion = std::move(newDummyMotion);
         width = w;
         height = h;
         index = 0;
@@ -157,8 +182,7 @@ struct TemporalGpu::Impl {
             current.get()) {
             return;
         }
-        gpuOnlyAllocated = false;
-        // Only completed leases reach the pool. Size changes replace all state.
+        // Only completed leases reach the pool. Size/mode changes replace all state atomically.
         current = {};
         guide = {};
         motion = {};
@@ -169,28 +193,48 @@ struct TemporalGpu::Impl {
         guides = {};
         low = {};
         lowGuide = {};
+        width = 0;
+        height = 0;
+        index = 0;
+        lowAllocated = false;
+        gpuOnlyAllocated = false;
+
         const auto count = static_cast<std::uint64_t>(w) * h;
         auto acquire = [&](std::uint64_t bytes, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state,
                            bool writable = false) {
             return pool->acquire(buffer(bytes, writable), heap, D3D12_HEAP_FLAG_NONE, state);
         };
-        current = acquire(count * 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-        guide = acquire(count * 4, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-        motion = acquire(count * 8, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-        output = acquire(count * 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                         true);
-        readback = acquire(count * 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        auto newCurrent =
+            acquire(count * 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        auto newGuide =
+            acquire(count * 4, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        auto newMotion =
+            acquire(count * 8, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        auto newOutput = acquire(count * 16, D3D12_HEAP_TYPE_DEFAULT,
+                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+        auto newReadback =
+            acquire(count * 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        std::array<GpuResourcePool::Lease, 2> newHistories, newGuides;
         for (int i = 0; i < 2; ++i) {
-            histories[i] = acquire(count * 16, D3D12_HEAP_TYPE_DEFAULT,
+            newHistories[i] = acquire(count * 16, D3D12_HEAP_TYPE_DEFAULT,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+            newGuides[i] = acquire(count * 4, D3D12_HEAP_TYPE_DEFAULT,
                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
-            guides[i] = acquire(count * 4, D3D12_HEAP_TYPE_DEFAULT,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
         }
         const auto lc = lowMode ? static_cast<std::uint64_t>((w + 1) / 2) * ((h + 1) / 2) : 1;
-        low = acquire(lc * 16, D3D12_HEAP_TYPE_DEFAULT,
-                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
-        lowGuide = acquire(lc * 16, D3D12_HEAP_TYPE_DEFAULT,
-                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+        auto newLow = acquire(lc * 16, D3D12_HEAP_TYPE_DEFAULT,
+                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+        auto newLowGuide = acquire(lc * 16, D3D12_HEAP_TYPE_DEFAULT,
+                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+        current = std::move(newCurrent);
+        guide = std::move(newGuide);
+        motion = std::move(newMotion);
+        output = std::move(newOutput);
+        readback = std::move(newReadback);
+        histories = std::move(newHistories);
+        guides = std::move(newGuides);
+        low = std::move(newLow);
+        lowGuide = std::move(newLowGuide);
         width = w;
         height = h;
         index = 0;
@@ -218,14 +262,14 @@ TemporalGpu::TemporalGpu(ID3D12Device* device, std::shared_ptr<GpuResourcePool> 
     impl_->init(device, std::move(sharedPool));
 }
 TemporalGpu::~TemporalGpu() {
-    // A timeout must not free resources still referenced by a live GPU queue.
-    // Quarantine is bounded by the shared lease budget and reclaimed only after
-    // completion/device removal. It never submits further work on that queue.
-    static std::mutex mutex;
-    static std::vector<std::shared_ptr<Impl>> retired;
-    std::scoped_lock lock(mutex);
-    std::erase_if(retired, [](const auto& p) { return p->complete(); });
-    if (impl_ && !impl_->complete()) retired.push_back(impl_);
+    // Bounded drain for any pending CPU-queue submission before releasing leases back
+    // to GpuResourcePool (which keeps retired resources alive until fence completion).
+    // Never retain D3D12 COM objects in a static vector across DllMain teardown.
+    if (impl_ && !impl_->complete() && impl_->fence && impl_->event) {
+        if (SUCCEEDED(impl_->fence->SetEventOnCompletion(impl_->pending, impl_->event))) {
+            WaitForSingleObject(impl_->event, 2000);
+        }
+    }
 }
 ID3D12Device* TemporalGpu::device() const { return impl_->device.Get(); }
 TemporalGpuResult TemporalGpu::process(int w, int h, const Feature18Settings& color,
@@ -235,6 +279,7 @@ TemporalGpuResult TemporalGpu::process(int w, int h, const Feature18Settings& co
                                        float weight, double dt) {
     auto& p = *impl_;
     if (p.failed) throw std::runtime_error("AF GPU queue needs reset after a failed submission");
+    p.ensureCpuQueue();
     const auto count = static_cast<std::size_t>(w) * h;
     const bool lowMode = settings.mode == AntiFlickerMode::LowFrequency;
     p.allocate(w, h, lowMode);
@@ -332,12 +377,19 @@ TemporalGpuResult TemporalGpu::process(int w, int h, const Feature18Settings& co
     p.queue->ExecuteCommandLists(1, lists);
     p.pending = ++p.value;
     const auto signal = p.queue->Signal(p.fence.Get(), p.pending);
-    p.submitted(p.pending);
     if (FAILED(signal)) {
+        p.pending = 0;
         p.failed = true;
         check(signal, "AF signal");
     }
-    if (p.fence->GetCompletedValue() < p.pending) {
+    p.submitted(p.pending);
+    const auto completed = p.fence->GetCompletedValue();
+    if (completed == std::numeric_limits<std::uint64_t>::max()) {
+        p.failed = true;
+        check(p.device->GetDeviceRemovedReason(), "AF device status");
+        throw std::runtime_error("AF GPU device removed");
+    }
+    if (completed < p.pending) {
         const auto eventStatus = p.fence->SetEventOnCompletion(p.pending, p.event);
         if (FAILED(eventStatus)) {
             p.failed = true;
@@ -376,6 +428,15 @@ TemporalGpuResult TemporalGpu::process(int w, int h, const Feature18Settings& co
     stats.rejected = count - stats.accepted;
     stats.bytes = p.pool->stats().bytes;
     return stats;
+}
+
+void TemporalGpu::markSubmitted(ID3D12Fence* fence, std::uint64_t fenceValue) {
+    if (!impl_ || !fence || fenceValue == 0) return;
+    auto& p = *impl_;
+    for (auto* lease : {&p.histories[0], &p.histories[1], &p.guides[0], &p.guides[1], &p.low,
+                        &p.lowGuide, &p.dummyMotion}) {
+        lease->submitted(fence, fenceValue);
+    }
 }
 
 void TemporalGpu::resetHistory() {
@@ -462,10 +523,7 @@ void TemporalGpu::recordGpu(ID3D12GraphicsCommandList* cmd, int w, int h,
     cmd->ResourceBarrier(1, &uavBar);
 
     if (externalFence && fenceValue > 0) {
-        for (auto* lease : {&p.histories[0], &p.histories[1], &p.guides[0], &p.guides[1], &p.low,
-                            &p.lowGuide, &p.dummyMotion}) {
-            lease->submitted(externalFence, fenceValue);
-        }
+        markSubmitted(externalFence, fenceValue);
     }
     p.index = next;
 }

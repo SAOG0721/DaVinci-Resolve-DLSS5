@@ -54,17 +54,22 @@ void AntiFlicker::invalidate() {
     stats_.historyWeight = 0;
     stats_.gpuBytes = 0;
 }
-void AntiFlicker::setGpuDevice(ID3D12Device* device) {
-    if (gpu_ && gpu_->device() == device) return;
+void AntiFlicker::setGpuDevice(ID3D12Device* device, std::shared_ptr<GpuResourcePool> sharedPool) {
+    if (gpu_ && gpu_->device() == device && gpuPoolTag_ == sharedPool.get()) return;
     gpu_.reset();
+    gpuPoolTag_ = nullptr;
     invalidate();
-    if (device) gpu_ = std::make_shared<TemporalGpu>(device);
+    if (device) {
+        gpuPoolTag_ = sharedPool.get();
+        gpu_ = std::make_shared<TemporalGpu>(device, std::move(sharedPool));
+    }
 }
 void AntiFlicker::process(const TemporalFrameContext& context, const Feature18Settings& color,
                           const AntiFlickerSettings& settings, std::span<const float> original,
                           std::vector<float>& corrected, std::span<const float> motion) {
     if (settings.mode == AntiFlickerMode::Off || settings.strength == 0) {
         gpu_.reset();
+        gpuPoolTag_ = nullptr;
         invalidate();
         return;
     }
@@ -88,7 +93,8 @@ void AntiFlicker::process(const TemporalFrameContext& context, const Feature18Se
                          keyColor == committed_->color && settings == committed_->settings;
     if (sameKey && context.time == committed_->context.time &&
         context.inputRevision == committed_->context.inputRevision &&
-        context.guidanceRevision == committed_->context.guidanceRevision && !context.reset) {
+        context.guidanceRevision == committed_->context.guidanceRevision && !context.reset &&
+        cachedOutput_.size() == corrected.size()) {
         corrected = cachedOutput_;
         ++stats_.cacheHits;
         return;
@@ -104,6 +110,39 @@ void AntiFlicker::process(const TemporalFrameContext& context, const Feature18Se
         continuous ? static_cast<float>(std::exp(-dt / settings.responseSeconds)) : 0;
     if (!continuous) ++stats_.resets;
     stats_.historyWeight = weight;
+    if (gpu_) {
+        TemporalGpuResult result{};
+        try {
+            result = gpu_->process(w, h, color, settings, original, corrected, motion, weight, dt);
+        } catch (...) {
+            invalidate();
+            throw;
+        }
+        // Release any CPU history buffers unused by the GPU path.
+        decltype(history_){}.swap(history_);
+        decltype(scratch_){}.swap(scratch_);
+        decltype(guide_){}.swap(guide_);
+        decltype(nextGuide_){}.swap(nextGuide_);
+        decltype(low_){}.swap(low_);
+        decltype(lowGuide_){}.swap(lowGuide_);
+        decltype(lowValid_){}.swap(lowValid_);
+        // Retain duplicate-frame output cache only within budget (avoids unbounded host RAM
+        // while keeping paused/duplicate renders exact without re-dispatching).
+        const std::size_t outputBytes = corrected.size() * sizeof(float);
+        if (outputBytes <= budget_) {
+            cachedOutput_ = corrected;
+        } else {
+            decltype(cachedOutput_){}.swap(cachedOutput_);
+        }
+        committed_ = Key{context, keyColor, settings};
+        ++stats_.frames;
+        stats_.accepted += result.accepted;
+        stats_.rejected += result.rejected;
+        stats_.bytes = cachedOutput_.size() * sizeof(float);
+        stats_.peakBytes = std::max(stats_.peakBytes, stats_.bytes);
+        stats_.gpuBytes = result.bytes;
+        return;
+    }
     const bool lowMode = settings.mode == AntiFlickerMode::LowFrequency;
     const int lw = (w + 1) / 2, lh = (h + 1) / 2;
     const auto lowCount = static_cast<std::size_t>(lw) * lh;
@@ -113,19 +152,6 @@ void AntiFlicker::process(const TemporalFrameContext& context, const Feature18Se
     if (bytes > budget_) {
         invalidate();
         throw std::runtime_error("Antiflicker history exceeds its bounded CPU memory budget");
-    }
-    if (gpu_) {
-        const auto result =
-            gpu_->process(w, h, color, settings, original, corrected, motion, weight, dt);
-        cachedOutput_ = corrected;
-        committed_ = Key{context, keyColor, settings};
-        ++stats_.frames;
-        stats_.accepted += result.accepted;
-        stats_.rejected += result.rejected;
-        stats_.bytes = cachedOutput_.size() * sizeof(float);
-        stats_.peakBytes = std::max(stats_.peakBytes, stats_.bytes);
-        stats_.gpuBytes = result.bytes;
-        return;
     }
     if (history_.size() != count) invalidate();
     history_.resize(count);

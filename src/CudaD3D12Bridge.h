@@ -63,7 +63,10 @@ class CudaD3D12Bridge final {
 
     void reset();
     [[nodiscard]] bool isActive() const noexcept;
-    [[nodiscard]] const std::string& lastError() const noexcept;
+    [[nodiscard]] std::string lastError() const;
+
+    // Drains any deferred CUDA/D3D12/NVOF teardown entries cleanly outside DllMain.
+    static void drainDeferredCleanupsOnUnload() noexcept;
 
    private:
     struct Impl;

@@ -136,6 +136,14 @@ set(LAMINAR_SHADER_HEADERS
     "${LAMINAR_SHADER_DIRECTORY}/cs_cpm_median_parabolic.h"
     "${LAMINAR_SHADER_DIRECTORY}/cs_cpm_median_only.h"
     "${LAMINAR_SHADER_DIRECTORY}/cs_refine_inverse_lk.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_kopt_prep_luma_grad.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_kopt_downsample2x.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_kopt_patch_seed.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_kopt_patch_rb_prop.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_kopt_patch_kalman12.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_kopt_densify_flow.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_kopt_global_affine.h"
+    "${LAMINAR_SHADER_DIRECTORY}/cs_kopt_wta.h"
     "${LAMINAR_SHADER_DIRECTORY}/cs_upsample_pack.h"
     "${LAMINAR_SHADER_DIRECTORY}/cs_global_meta_reduce.h"
     "${LAMINAR_SHADER_DIRECTORY}/cs_upsample_forward.h"
@@ -153,6 +161,7 @@ add_custom_command(
         "${LAMINAR_SDK_ROOT}/shaders/lam_solver_dis.hlsl"
         "${LAMINAR_SDK_ROOT}/shaders/lam_solver_cpm.hlsl"
         "${LAMINAR_SDK_ROOT}/shaders/lam_refine_lk.hlsl"
+        "${LAMINAR_SDK_ROOT}/shaders/lam_solver_kalman_opt.hlsl"
         "${LAMINAR_SDK_ROOT}/shaders/lam_upsample_pack.hlsl"
         scripts/Compile-LaminarShaders.ps1
     VERBATIM)

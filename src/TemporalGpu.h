@@ -35,6 +35,8 @@ class TemporalGpu {
                    ID3D12Resource* deltaOutBuf, float weight, double seconds, bool resetHistory,
                    ID3D12Fence* externalFence, std::uint64_t fenceValue);
 
+    void markSubmitted(ID3D12Fence* fence, std::uint64_t fenceValue);
+
     void resetHistory();
 
    private:

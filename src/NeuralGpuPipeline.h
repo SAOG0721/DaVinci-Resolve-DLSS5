@@ -23,7 +23,7 @@ struct NeuralPostOptions {
 
 // D3D12 compute pipeline sharing the Feature18Runtime device & resource pool.
 // Handles host-to-proxy encoding, Lanczos2 downsampling, guidance downsampling,
-// Magpie 0.6.14 residual detail/Oklab/frequency/diagnostics, Catmull-Rom
+// Magpie 0.7.2 residual detail/Oklab/frequency/diagnostics, Catmull-Rom
 // upsampling, host compositing, output views, and fast GPU content hashing.
 class NeuralGpuPipeline final {
    public:
@@ -51,7 +51,7 @@ class NeuralGpuPipeline final {
                                   int sourceWidth, int sourceHeight, int targetWidth,
                                   int targetHeight, bool hasMotion, bool hasConfidence);
 
-    // Record Magpie 0.6.14 PrepareResidual -> Catmull-Rom Upsample -> CompositeToHostVertical.
+    // Record Magpie 0.7.2 PrepareResidual -> Catmull-Rom Upsample -> CompositeToHostVertical.
     void recordDetailAndComposite(ID3D12GraphicsCommandList* cmd, ID3D12Resource* hostInputBuffer,
                                   ID3D12Resource* proxyFullTex, ID3D12Resource* reducedColorTex,
                                   ID3D12Resource* reducedDenoisedTex,

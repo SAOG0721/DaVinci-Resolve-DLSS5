@@ -27,7 +27,6 @@ using Microsoft::WRL::ComPtr;
 
 constexpr int kMinLaminarDim = 32;
 constexpr int kMaxLaminarDim = 16384;
-constexpr std::size_t kMotionCacheCapacity = 12;
 
 std::string formatHr(const char* op, HRESULT hr) {
     char buf[64];
@@ -137,12 +136,6 @@ bool createSharedInputPair(ID3D12Device* d3d12Device, ID3D11Device5* dev11, int 
 }  // namespace
 
 struct LaminarFlow::Impl {
-    struct MotionCacheEntry {
-        ComPtr<ID3D11Texture2D> key11;
-        ComPtr<ID3D12Resource> resource12;
-        std::uint64_t lastUsed = 0;
-    };
-
     // Shared D3D12 <-> D3D11 interop objects
     ComPtr<ID3D12Device> d3d12Device;
     LUID adapterLuid{};
@@ -156,15 +149,12 @@ struct LaminarFlow::Impl {
     ComPtr<ID3D11Device> standaloneDev11;
     ComPtr<ID3D11DeviceContext> standaloneCtx11;
 
-    // Shared D3D12/D3D11 input textures
+    // Single shared D3D12/D3D11 current-frame input texture
     int sharedInW = 0;
     int sharedInH = 0;
     ComPtr<ID3D12Resource> currIn12;
-    ComPtr<ID3D12Resource> prevIn12;
     ComPtr<ID3D11Texture2D> currIn11;
-    ComPtr<ID3D11Texture2D> prevIn11;
     ComPtr<ID3D11ShaderResourceView> currSrv11;
-    ComPtr<ID3D11ShaderResourceView> prevSrv11;
 
     // CPU fallback upload & readback textures
     int cpuTexW = 0;
@@ -180,25 +170,46 @@ struct LaminarFlow::Impl {
     int engineW = 0;
     int engineH = 0;
     laminar::Backend engineBackend = laminar::Backend::DisPP;
-    laminar::Preset enginePreset = laminar::Preset::Quality;
+    laminar::Preset enginePreset = laminar::Preset::Balanced;
     bool engineSharedOutput = false;
     ID3D11Device* engineDeviceRaw = nullptr;
 
-    // 12-slot LRU cache mapping Laminar flowBackwardTexture -> opened D3D12 resource
-    std::vector<MotionCacheEntry> motionCache;
-    std::uint64_t lruClock = 0;
+    // Single cached mapping: Laminar persistent flowBackwardTexture -> opened D3D12 resource
+    ComPtr<ID3D11Texture2D> cachedMotion11;
+    ComPtr<ID3D12Resource> cachedMotion12;
 
-    // Thread-safe deferred reset flag (UI thread writes, render thread consumes)
+    // Thread-safe deferred reset & device-removal flags
     std::atomic<bool> pendingReset{true};
+    std::atomic<bool> deviceRemoved{false};
     std::string lastError;
 
     // Destructor only releases ComPtrs and laminar::Engine (which only releases ComPtrs).
     // Zero D3D11 context calls -> 100% safe on Resolve UI thread.
     ~Impl() = default;
 
+    bool checkDevicesRemoved(const char* op) {
+        if (dev11) {
+            const HRESULT hr11 = dev11->GetDeviceRemovedReason();
+            if (FAILED(hr11)) {
+                deviceRemoved.store(true, std::memory_order_release);
+                lastError = formatHr((std::string(op) + " (D3D11 device removed)").c_str(), hr11);
+                return true;
+            }
+        }
+        if (d3d12Device) {
+            const HRESULT hr12 = d3d12Device->GetDeviceRemovedReason();
+            if (FAILED(hr12)) {
+                deviceRemoved.store(true, std::memory_order_release);
+                lastError = formatHr((std::string(op) + " (D3D12 device removed)").c_str(), hr12);
+                return true;
+            }
+        }
+        return false;
+    }
+
     void releaseEngineAndCaches() noexcept {
-        motionCache.clear();
-        lruClock = 0;
+        cachedMotion12.Reset();
+        cachedMotion11.Reset();
         engine.Shutdown();
         engineInitialized = false;
         engineW = engineH = 0;
@@ -208,14 +219,11 @@ struct LaminarFlow::Impl {
         pendingReset.store(true, std::memory_order_release);
     }
 
-    void releaseSharedResources() noexcept {
+    void releaseSharedD3D11Objects() noexcept {
         releaseEngineAndCaches();
         currSrv11.Reset();
-        prevSrv11.Reset();
         currIn11.Reset();
-        prevIn11.Reset();
         currIn12.Reset();
-        prevIn12.Reset();
         sharedInW = sharedInH = 0;
         cpuInputSrv.Reset();
         cpuInputTex.Reset();
@@ -226,42 +234,70 @@ struct LaminarFlow::Impl {
         fenceValue = 0;
         ctx11.Reset();
         dev11.Reset();
+    }
+
+    void releaseSharedResources() noexcept {
+        releaseSharedD3D11Objects();
         d3d12Device.Reset();
         adapterLuid = {};
     }
 
     void setSharedDevice(ID3D12Device* device, LUID luid) {
         if (d3d12Device.Get() == device && adapterLuid.LowPart == luid.LowPart &&
-            adapterLuid.HighPart == luid.HighPart && (!device || (dev11 && ctx11 && sharedFence11))) {
+            adapterLuid.HighPart == luid.HighPart &&
+            !deviceRemoved.load(std::memory_order_acquire)) {
             return;
         }
         releaseSharedResources();
+        deviceRemoved.store(false, std::memory_order_release);
         lastError.clear();
         if (!device) {
             return;
         }
-
+        // Lazy initialization: store D3D12 device + LUID only; defer creating ID3D11Device5
+        // and shared fences until Laminar is actually invoked.
         d3d12Device = device;
         adapterLuid = luid;
+    }
+
+    bool ensureSharedD3D11() {
+        if (dev11 && ctx11 && sharedFence12 && sharedFence11 &&
+            !deviceRemoved.load(std::memory_order_acquire)) {
+            return true;
+        }
+        if (!d3d12Device) {
+            if (lastError.empty()) {
+                lastError = "LaminarFlow shared D3D12 device not configured";
+            }
+            return false;
+        }
+        if (FAILED(d3d12Device->GetDeviceRemovedReason())) {
+            checkDevicesRemoved("LaminarFlow::ensureSharedD3D11");
+            return false;
+        }
+        // Clear any partial D3D11 state without losing d3d12Device/adapterLuid so transient
+        // creation failures can recover on retry.
+        releaseSharedD3D11Objects();
+        deviceRemoved.store(false, std::memory_order_release);
+        lastError.clear();
 
         ComPtr<IDXGIFactory4> factory;
         HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
         if (FAILED(hr)) {
             lastError = formatHr("CreateDXGIFactory2(Laminar)", hr);
-            releaseSharedResources();
-            return;
+            return false;
         }
 
         ComPtr<IDXGIAdapter1> adapter;
-        hr = factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter));
+        hr = factory->EnumAdapterByLuid(adapterLuid, IID_PPV_ARGS(&adapter));
         if (FAILED(hr) || !adapter) {
             for (UINT i = 0;; ++i) {
                 ComPtr<IDXGIAdapter1> candidate;
                 if (factory->EnumAdapters1(i, &candidate) == DXGI_ERROR_NOT_FOUND) break;
                 DXGI_ADAPTER_DESC1 desc{};
                 if (SUCCEEDED(candidate->GetDesc1(&desc)) &&
-                    desc.AdapterLuid.LowPart == luid.LowPart &&
-                    desc.AdapterLuid.HighPart == luid.HighPart) {
+                    desc.AdapterLuid.LowPart == adapterLuid.LowPart &&
+                    desc.AdapterLuid.HighPart == adapterLuid.HighPart) {
                     adapter = std::move(candidate);
                     hr = S_OK;
                     break;
@@ -270,8 +306,7 @@ struct LaminarFlow::Impl {
         }
         if (FAILED(hr) || !adapter) {
             lastError = "Matching DXGI adapter LUID not found for Laminar D3D11 interop";
-            releaseSharedResources();
-            return;
+            return false;
         }
 
         // Explicitly omit D3D11_CREATE_DEVICE_SINGLETHREADED so UI-thread teardown is safe.
@@ -283,28 +318,27 @@ struct LaminarFlow::Impl {
                                nullptr, &baseCtx);
         if (FAILED(hr)) {
             lastError = formatHr("D3D11CreateDevice(Laminar shared)", hr);
-            releaseSharedResources();
-            return;
+            return false;
         }
 
         hr = baseDev.As(&dev11);
         if (FAILED(hr)) {
             lastError = formatHr("QueryInterface(ID3D11Device5)", hr);
-            releaseSharedResources();
-            return;
+            releaseSharedD3D11Objects();
+            return false;
         }
         hr = baseCtx.As(&ctx11);
         if (FAILED(hr)) {
             lastError = formatHr("QueryInterface(ID3D11DeviceContext4)", hr);
-            releaseSharedResources();
-            return;
+            releaseSharedD3D11Objects();
+            return false;
         }
 
         hr = d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&sharedFence12));
         if (FAILED(hr)) {
             lastError = formatHr("CreateFence(Laminar shared D3D12)", hr);
-            releaseSharedResources();
-            return;
+            releaseSharedD3D11Objects();
+            return false;
         }
 
         HANDLE fenceHandle = nullptr;
@@ -312,21 +346,22 @@ struct LaminarFlow::Impl {
                                              &fenceHandle);
         if (FAILED(hr) || !fenceHandle) {
             lastError = formatHr("CreateSharedHandle(Laminar shared fence)", hr);
-            releaseSharedResources();
-            return;
+            releaseSharedD3D11Objects();
+            return false;
         }
 
         hr = dev11->OpenSharedFence(fenceHandle, IID_PPV_ARGS(&sharedFence11));
         CloseHandle(fenceHandle);
         if (FAILED(hr)) {
             lastError = formatHr("OpenSharedFence(Laminar D3D11)", hr);
-            releaseSharedResources();
-            return;
+            releaseSharedD3D11Objects();
+            return false;
         }
 
         // Release standalone device if previously created so all paths share one D3D11 device.
         standaloneCtx11.Reset();
         standaloneDev11.Reset();
+        return true;
     }
 
     bool ensureStandaloneD3D11() {
@@ -379,9 +414,9 @@ struct LaminarFlow::Impl {
             return true;
         }
 
-        // Clear opened D3D12 motion handles before reinitializing Laminar textures.
-        motionCache.clear();
-        lruClock = 0;
+        // Clear opened D3D12 motion handle before reinitializing Laminar textures.
+        cachedMotion12.Reset();
+        cachedMotion11.Reset();
         engine.Shutdown();
         engineInitialized = false;
         cpuHasPrev = false;
@@ -411,12 +446,10 @@ struct LaminarFlow::Impl {
         return true;
     }
 
-    bool prepareSharedInputs(int width, int height, ID3D12Resource** outCurrD3D12,
-                             ID3D12Resource** outPrevD3D12) {
+    bool prepareSharedInputs(int width, int height, ID3D12Resource** outCurrD3D12) {
         if (outCurrD3D12) *outCurrD3D12 = nullptr;
-        if (outPrevD3D12) *outPrevD3D12 = nullptr;
 
-        if (!outCurrD3D12 || !outPrevD3D12) {
+        if (!outCurrD3D12) {
             lastError = "Null output pointer in LaminarFlow::prepareSharedInputs";
             return false;
         }
@@ -425,44 +458,35 @@ struct LaminarFlow::Impl {
             lastError = "Invalid Laminar shared input dimensions (must be 32..16384)";
             return false;
         }
-        if (!d3d12Device || !dev11 || !ctx11 || !sharedFence12 || !sharedFence11) {
-            if (lastError.empty()) {
-                lastError = "LaminarFlow shared D3D12/D3D11 device not initialized";
-            }
+        if (!ensureSharedD3D11()) {
+            return false;
+        }
+        if (checkDevicesRemoved("LaminarFlow::prepareSharedInputs")) {
             return false;
         }
 
-        if (sharedInW != width || sharedInH != height || !currIn12 || !prevIn12 || !currSrv11 ||
-            !prevSrv11) {
+        if (sharedInW != width || sharedInH != height || !currIn12 || !currSrv11) {
             currSrv11.Reset();
-            prevSrv11.Reset();
             currIn11.Reset();
-            prevIn11.Reset();
             currIn12.Reset();
-            prevIn12.Reset();
             sharedInW = sharedInH = 0;
 
-            ComPtr<ID3D12Resource> c12, p12;
-            ComPtr<ID3D11Texture2D> c11, p11;
-            ComPtr<ID3D11ShaderResourceView> csrv, psrv;
+            ComPtr<ID3D12Resource> c12;
+            ComPtr<ID3D11Texture2D> c11;
+            ComPtr<ID3D11ShaderResourceView> csrv;
             if (!createSharedInputPair(d3d12Device.Get(), dev11.Get(), width, height, c12, c11,
-                                       csrv, lastError) ||
-                !createSharedInputPair(d3d12Device.Get(), dev11.Get(), width, height, p12, p11,
-                                       psrv, lastError)) {
+                                       csrv, lastError)) {
+                checkDevicesRemoved("LaminarFlow::prepareSharedInputs");
                 return false;
             }
             currIn12 = std::move(c12);
-            prevIn12 = std::move(p12);
             currIn11 = std::move(c11);
-            prevIn11 = std::move(p11);
             currSrv11 = std::move(csrv);
-            prevSrv11 = std::move(psrv);
             sharedInW = width;
             sharedInH = height;
         }
 
         *outCurrD3D12 = currIn12.Get();
-        *outPrevD3D12 = prevIn12.Get();
         lastError.clear();
         return true;
     }
@@ -473,12 +497,11 @@ struct LaminarFlow::Impl {
             return nullptr;
         }
 
-        for (auto& entry : motionCache) {
-            if (entry.key11.Get() == tex11) {
-                entry.lastUsed = ++lruClock;
-                return entry.resource12.Get();
-            }
+        if (cachedMotion11.Get() == tex11 && cachedMotion12) {
+            return cachedMotion12.Get();
         }
+        cachedMotion12.Reset();
+        cachedMotion11.Reset();
 
         ComPtr<IDXGIResource1> dxgiRes;
         HRESULT hr = tex11->QueryInterface(IID_PPV_ARGS(&dxgiRes));
@@ -502,26 +525,13 @@ struct LaminarFlow::Impl {
             return nullptr;
         }
 
-        if (motionCache.size() >= kMotionCacheCapacity) {
-            auto victim = std::min_element(
-                motionCache.begin(), motionCache.end(),
-                [](const MotionCacheEntry& a, const MotionCacheEntry& b) noexcept {
-                    return a.lastUsed < b.lastUsed;
-                });
-            motionCache.erase(victim);
-        }
-
-        MotionCacheEntry entry;
-        entry.key11 = tex11;
-        entry.resource12 = res12;
-        entry.lastUsed = ++lruClock;
-        motionCache.push_back(std::move(entry));
-        return res12.Get();
+        cachedMotion11 = tex11;
+        cachedMotion12 = std::move(res12);
+        return cachedMotion12.Get();
     }
 
     bool executeShared(ID3D12CommandQueue* d3d12Queue, int width, int height, bool useCpmLk,
-                       int quality, bool feedPrevFirst, bool forceReset,
-                       ID3D12Resource** outMotionD3D12) {
+                       int quality, bool forceReset, ID3D12Resource** outMotionD3D12) {
         if (outMotionD3D12) *outMotionD3D12 = nullptr;
 
         if (!d3d12Queue || !outMotionD3D12) {
@@ -533,88 +543,81 @@ struct LaminarFlow::Impl {
             lastError = "Invalid Laminar dimensions (must be 32..16384)";
             return false;
         }
-        if (!d3d12Device || !dev11 || !ctx11 || !sharedFence12 || !sharedFence11) {
-            if (lastError.empty()) {
-                lastError = "LaminarFlow shared D3D12/D3D11 device not initialized";
-            }
+        if (!ensureSharedD3D11()) {
             return false;
         }
-        if (sharedInW != width || sharedInH != height || !currSrv11 || !prevSrv11) {
-            lastError = "LaminarFlow shared inputs not prepared for requested dimensions";
+        if (checkDevicesRemoved("LaminarFlow::executeShared")) {
+            return false;
+        }
+        if (sharedInW != width || sharedInH != height || !currSrv11) {
+            lastError = "LaminarFlow shared input not prepared for requested dimensions";
             return false;
         }
 
         bool reinitialized = false;
         if (!ensureEngine(dev11.Get(), ctx11.Get(), width, height, selectBackend(useCpmLk),
                           selectPreset(quality), true, reinitialized)) {
+            checkDevicesRemoved("LaminarFlow::executeShared(ensureEngine)");
             return false;
         }
 
-        // D3D12 -> D3D11 GPU fence handoff (inputs must already be in D3D12_RESOURCE_STATE_COMMON)
+        // D3D12 -> D3D11 GPU fence handoff (shared input must already be in D3D12_RESOURCE_STATE_COMMON)
         const std::uint64_t waitVal = ++fenceValue;
         HRESULT hr = d3d12Queue->Signal(sharedFence12.Get(), waitVal);
         if (FAILED(hr)) {
-            lastError = formatHr("ID3D12CommandQueue::Signal(Laminar input fence)", hr);
+            if (!checkDevicesRemoved("ID3D12CommandQueue::Signal(Laminar input fence)")) {
+                lastError = formatHr("ID3D12CommandQueue::Signal(Laminar input fence)", hr);
+            }
             return false;
         }
         hr = ctx11->Wait(sharedFence11.Get(), waitVal);
         if (FAILED(hr)) {
-            lastError = formatHr("ID3D11DeviceContext4::Wait(Laminar input fence)", hr);
+            if (!checkDevicesRemoved("ID3D11DeviceContext4::Wait(Laminar input fence)")) {
+                lastError = formatHr("ID3D11DeviceContext4::Wait(Laminar input fence)", hr);
+            }
             return false;
         }
 
         const bool hadPendingReset = pendingReset.exchange(false, std::memory_order_acq_rel);
         const bool needReset = forceReset || hadPendingReset || reinitialized;
 
-        if (feedPrevFirst) {
-            laminar::FrameInput prevInput{};
-            prevInput.colorSrv = prevSrv11.Get();
-            prevInput.transfer = laminar::ColorTransfer::SdrGamma;
-            prevInput.forceReset = true;
-            if (!engine.Execute(prevInput)) {
-                pendingReset.store(true, std::memory_order_release);
-                lastError = "Laminar Execute(prev) failed: " + engine.GetLastError();
-                return false;
-            }
-
-            laminar::FrameInput currInput{};
-            currInput.colorSrv = currSrv11.Get();
-            currInput.transfer = laminar::ColorTransfer::SdrGamma;
-            currInput.forceReset = false;
-            if (!engine.Execute(currInput)) {
-                pendingReset.store(true, std::memory_order_release);
-                lastError = "Laminar Execute(curr) failed: " + engine.GetLastError();
-                return false;
-            }
-        } else {
-            laminar::FrameInput currInput{};
-            currInput.colorSrv = currSrv11.Get();
-            currInput.transfer = laminar::ColorTransfer::SdrGamma;
-            currInput.forceReset = needReset;
-            if (!engine.Execute(currInput)) {
-                pendingReset.store(true, std::memory_order_release);
+        laminar::FrameInput currInput{};
+        currInput.colorSrv = currSrv11.Get();
+        currInput.transfer = laminar::ColorTransfer::SdrGamma;
+        currInput.forceReset = needReset;
+        if (!engine.Execute(currInput)) {
+            pendingReset.store(true, std::memory_order_release);
+            if (!checkDevicesRemoved("LaminarFlow::executeShared(Execute)")) {
                 lastError = "Laminar Execute failed: " + engine.GetLastError();
-                return false;
             }
+            return false;
         }
 
         // D3D11 -> D3D12 GPU fence handoff
         const std::uint64_t doneVal = ++fenceValue;
         hr = ctx11->Signal(sharedFence11.Get(), doneVal);
         if (FAILED(hr)) {
-            lastError = formatHr("ID3D11DeviceContext4::Signal(Laminar output fence)", hr);
+            if (!checkDevicesRemoved("ID3D11DeviceContext4::Signal(Laminar output fence)")) {
+                lastError = formatHr("ID3D11DeviceContext4::Signal(Laminar output fence)", hr);
+            }
             return false;
         }
         ctx11->Flush();
+        if (checkDevicesRemoved("LaminarFlow::executeShared(post-flush)")) {
+            return false;
+        }
         hr = d3d12Queue->Wait(sharedFence12.Get(), doneVal);
         if (FAILED(hr)) {
-            lastError = formatHr("ID3D12CommandQueue::Wait(Laminar output fence)", hr);
+            if (!checkDevicesRemoved("ID3D12CommandQueue::Wait(Laminar output fence)")) {
+                lastError = formatHr("ID3D12CommandQueue::Wait(Laminar output fence)", hr);
+            }
             return false;
         }
 
         const laminar::MotionPacketView packet = engine.GetOutputView();
         ID3D12Resource* motion12 = openMotionCached(packet.flowBackwardTexture);
         if (!motion12) {
+            checkDevicesRemoved("LaminarFlow::executeShared(openMotionCached)");
             return false;
         }
 
@@ -688,6 +691,9 @@ struct LaminarFlow::Impl {
                 "Invalid Laminar optical flow extent (minimum 32x32, maximum 16384x16384)");
         }
 
+        if (d3d12Device && (!dev11 || !ctx11) && !deviceRemoved.load(std::memory_order_acquire)) {
+            ensureSharedD3D11();
+        }
         if (!ensureStandaloneD3D11()) {
             throw std::runtime_error(lastError);
         }
@@ -786,16 +792,15 @@ void LaminarFlow::setSharedDevice(ID3D12Device* d3d12Device, LUID adapterLuid) {
     impl_->setSharedDevice(d3d12Device, adapterLuid);
 }
 
-bool LaminarFlow::prepareSharedInputs(int width, int height, ID3D12Resource** outCurrD3D12,
-                                      ID3D12Resource** outPrevD3D12) {
-    return impl_->prepareSharedInputs(width, height, outCurrD3D12, outPrevD3D12);
+bool LaminarFlow::prepareSharedInputs(int width, int height, ID3D12Resource** outCurrD3D12) {
+    return impl_->prepareSharedInputs(width, height, outCurrD3D12);
 }
 
 bool LaminarFlow::executeShared(ID3D12CommandQueue* d3d12Queue, int width, int height,
-                                bool useCpmLk, int quality, bool feedPrevFirst, bool forceReset,
+                                bool useCpmLk, int quality, bool forceReset,
                                 ID3D12Resource** outMotionD3D12) {
-    return impl_->executeShared(d3d12Queue, width, height, useCpmLk, quality, feedPrevFirst,
-                                forceReset, outMotionD3D12);
+    return impl_->executeShared(d3d12Queue, width, height, useCpmLk, quality, forceReset,
+                                outMotionD3D12);
 }
 
 MotionField LaminarFlow::estimate(const unsigned char* currRgba8, const unsigned char* prevRgba8,
@@ -805,6 +810,12 @@ MotionField LaminarFlow::estimate(const unsigned char* currRgba8, const unsigned
 }
 
 void LaminarFlow::reset() { impl_->pendingReset.store(true, std::memory_order_release); }
+
+bool LaminarFlow::isDeviceRemoved() const noexcept {
+    return impl_->deviceRemoved.load(std::memory_order_acquire) ||
+           (impl_->dev11 && FAILED(impl_->dev11->GetDeviceRemovedReason())) ||
+           (impl_->d3d12Device && FAILED(impl_->d3d12Device->GetDeviceRemovedReason()));
+}
 
 const std::string& LaminarFlow::lastError() const noexcept { return impl_->lastError; }
 

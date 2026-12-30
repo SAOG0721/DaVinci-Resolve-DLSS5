@@ -7,9 +7,12 @@
 #include <nvOpticalFlowCuda.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -43,6 +46,124 @@ struct ContextScope {
         cuCtxPopCurrent(&previous);
     }
 };
+
+bool waitCuEventBounded(CUevent ev, DWORD timeoutMs = 5000) noexcept {
+    if (!ev) return true;
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    int spins = 0;
+    for (;;) {
+        const CUresult q = cuEventQuery(ev);
+        if (q == CUDA_SUCCESS) return true;
+        if (q != CUDA_ERROR_NOT_READY) return false;
+        if (GetTickCount64() >= deadline) return false;
+        if (spins < 16) {
+            ++spins;
+            Sleep(0);
+        } else {
+            Sleep(1);
+        }
+    }
+}
+
+struct DeferredNvofCleanup {
+    CUcontext ctx = nullptr;
+    CUevent doneEvent = nullptr;
+    bool doneRecorded = false;
+    NV_OF_CUDA_API_FUNCTION_LIST api{};
+    NvOFHandle handle = nullptr;
+    std::array<NvOFGPUBufferHandle, 6> buffers{};
+    HMODULE module = nullptr;
+};
+
+// Heap-allocated immortal containers avoid FreeLibrary / CUDA calls under DllMain loader lock.
+std::mutex& deferredNvofMutex() noexcept {
+    static auto* m = new std::mutex();
+    return *m;
+}
+
+std::vector<DeferredNvofCleanup>& deferredNvofQueue() noexcept {
+    static auto* q = new std::vector<DeferredNvofCleanup>();
+    return *q;
+}
+
+void destroyNvofInCurrentContext(DeferredNvofCleanup& item) noexcept {
+    if (item.doneEvent) {
+        if (item.doneRecorded) {
+            waitCuEventBounded(item.doneEvent, 5000);
+        }
+        cuEventDestroy(item.doneEvent);
+        item.doneEvent = nullptr;
+        item.doneRecorded = false;
+    }
+    for (auto& buf : item.buffers) {
+        if (buf && item.api.nvOFDestroyGPUBufferCuda) {
+            item.api.nvOFDestroyGPUBufferCuda(buf);
+        }
+        buf = nullptr;
+    }
+    if (item.handle && item.api.nvOFDestroy) {
+        item.api.nvOFDestroy(item.handle);
+        item.handle = nullptr;
+    }
+    if (item.module) {
+        FreeLibrary(item.module);
+        item.module = nullptr;
+    }
+}
+
+void enqueueDeferredNvofCleanup(DeferredNvofCleanup&& entry) noexcept {
+    if (!entry.ctx) return;
+    try {
+        std::scoped_lock lock(deferredNvofMutex());
+        deferredNvofQueue().push_back(std::move(entry));
+    } catch (...) {
+    }
+}
+
+void drainDeferredNvofCleanups(CUcontext currentCtx) noexcept {
+    if (!currentCtx) return;
+    std::vector<DeferredNvofCleanup> ready;
+    {
+        std::scoped_lock lock(deferredNvofMutex());
+        auto& q = deferredNvofQueue();
+        auto it = q.begin();
+        while (it != q.end()) {
+            if (it->ctx == currentCtx) {
+                ready.push_back(std::move(*it));
+                it = q.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& item : ready) {
+        destroyNvofInCurrentContext(item);
+    }
+}
+
+CUdevice selectCudaDeviceByLuid(bool hasLuid, LUID targetLuid) {
+    int count = 0;
+    checkCu(cuDeviceGetCount(&count), "Query CUDA device count");
+    if (count <= 0) throw std::runtime_error("No CUDA device available for optical flow");
+    if (hasLuid) {
+        for (int i = 0; i < count; ++i) {
+            CUdevice cand = 0;
+            if (cuDeviceGet(&cand, i) != CUDA_SUCCESS) continue;
+            char cuLuid[8]{};
+            unsigned int nodeMask = 0;
+            if (cuDeviceGetLuid(cuLuid, &nodeMask, cand) == CUDA_SUCCESS) {
+                LUID luid{};
+                std::memcpy(&luid, cuLuid, sizeof(LUID));
+                if (luid.LowPart == targetLuid.LowPart && luid.HighPart == targetLuid.HighPart) {
+                    return cand;
+                }
+            }
+        }
+    }
+    CUdevice device = 0;
+    checkCu(cuDeviceGet(&device, 0), "Select optical flow CUDA device");
+    return device;
+}
 }  // namespace
 
 MotionField adaptExternalMotion(std::span<const float> rgba, int w, int h, const FlowSettings& s) {
@@ -100,9 +221,12 @@ std::vector<unsigned char> makeFlowProxy(std::span<const float> rgba, int w, int
 }
 
 struct OpticalFlow::Impl {
-    // CPU-fallback NVOF state (owns its own CUDA context)
+    // CPU-fallback NVOF state (uses LUID-matched CUDA primary context + dedicated stream)
     HMODULE module = nullptr;
+    CUdevice cpuDevice = 0;
+    bool cpuUsesPrimaryCtx = false;
     CUcontext context = nullptr;
+    CUstream cpuStream = nullptr;
     NvOFHandle handle = nullptr;
     NV_OF_CUDA_API_FUNCTION_LIST api{};
     NvOFGPUBufferHandle input = nullptr, reference = nullptr;
@@ -114,6 +238,8 @@ struct OpticalFlow::Impl {
     std::vector<float> confidence;
     AmdFlow amd;
     LaminarFlow laminar;
+    LUID sharedAdapterLuid{};
+    bool hasSharedAdapterLuid = false;
 
     // Cached CPU flow proxy from previous frame to avoid recomputing makeFlowProxy twice
     std::uint64_t cachedProxyHash = 0;
@@ -125,6 +251,8 @@ struct OpticalFlow::Impl {
     // GPU-native async NVOF state (borrows caller's CUDA context + CUstream)
     HMODULE gpuModule = nullptr;
     CUcontext gpuContext = nullptr;
+    CUevent gpuDoneEvent = nullptr;
+    bool gpuDoneRecorded = false;
     NvOFHandle gpuHandle = nullptr;
     NV_OF_CUDA_API_FUNCTION_LIST gpuApi{};
     NvOFGPUBufferHandle gpuInput = nullptr, gpuReference = nullptr;
@@ -141,134 +269,175 @@ struct OpticalFlow::Impl {
 
     void destroyGpu() noexcept {
         CUcontext currentCtx = nullptr;
-        const bool sameCtx =
-            gpuContext && cuCtxGetCurrent(&currentCtx) == CUDA_SUCCESS && currentCtx == gpuContext;
+        const bool hasCurrentCtx =
+            (cuCtxGetCurrent(&currentCtx) == CUDA_SUCCESS) && (currentCtx != nullptr);
+        const bool sameCtx = gpuContext != nullptr && hasCurrentCtx && currentCtx == gpuContext;
+        const bool hasResources = gpuDoneEvent || gpuHandle || gpuInput || gpuReference ||
+                                  gpuOutput || gpuBackwardOutput || gpuCost || gpuBackwardCost ||
+                                  gpuModule;
+
         if (sameCtx) {
-            for (auto buffer :
-                 {gpuInput, gpuReference, gpuOutput, gpuBackwardOutput, gpuCost, gpuBackwardCost}) {
-                if (buffer) gpuApi.nvOFDestroyGPUBufferCuda(buffer);
-            }
-            if (gpuHandle) gpuApi.nvOFDestroy(gpuHandle);
+            DeferredNvofCleanup local{};
+            local.ctx = gpuContext;
+            local.doneEvent = gpuDoneEvent;
+            local.doneRecorded = gpuDoneRecorded;
+            local.api = gpuApi;
+            local.handle = gpuHandle;
+            local.buffers = {gpuInput,          gpuReference, gpuOutput,
+                             gpuBackwardOutput, gpuCost,      gpuBackwardCost};
+            local.module = gpuModule;
+            destroyNvofInCurrentContext(local);
+        } else if (gpuContext != nullptr && hasResources) {
+            // Off-context (e.g. Resolve UI thread): defer buffer/session teardown AND keep
+            // gpuModule loaded until drained on gpuContext or plugin unload.
+            DeferredNvofCleanup deferred{};
+            deferred.ctx = gpuContext;
+            deferred.doneEvent = gpuDoneEvent;
+            deferred.doneRecorded = gpuDoneRecorded;
+            deferred.api = gpuApi;
+            deferred.handle = gpuHandle;
+            deferred.buffers = {gpuInput,          gpuReference, gpuOutput,
+                                gpuBackwardOutput, gpuCost,      gpuBackwardCost};
+            deferred.module = gpuModule;
+            enqueueDeferredNvofCleanup(std::move(deferred));
+        } else if (gpuModule) {
+            FreeLibrary(gpuModule);
         }
+
         gpuInput = gpuReference = gpuOutput = gpuBackwardOutput = gpuCost = gpuBackwardCost =
             nullptr;
         gpuHandle = nullptr;
+        gpuDoneEvent = nullptr;
+        gpuDoneRecorded = false;
         gpuContext = nullptr;
+        gpuApi = {};
         gpuBidirectional = false;
         gpuCostEnabled = false;
-        if (gpuModule) FreeLibrary(gpuModule);
         gpuModule = nullptr;
         gpuWidth = gpuHeight = gpuQuality = 0;
+
+        if (hasCurrentCtx) {
+            drainDeferredNvofCleanups(currentCtx);
+        }
     }
 
     void initializeGpu(CUcontext callerCtx, int w, int h, int q) {
         destroyGpu();
         if (!callerCtx) throw std::runtime_error("GPU NVOF requires an active CUDA context");
+        drainDeferredNvofCleanups(callerCtx);
         gpuContext = callerCtx;
-        gpuModule = LoadLibraryExW(L"nvofapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!gpuModule)
-            throw std::runtime_error("NVIDIA optical flow driver nvofapi64.dll unavailable");
-        using Create = NV_OF_STATUS(NVOFAPI*)(uint32_t, NV_OF_CUDA_API_FUNCTION_LIST*);
-        const auto create =
-            reinterpret_cast<Create>(GetProcAddress(gpuModule, "NvOFAPICreateInstanceCuda"));
-        if (!create) throw std::runtime_error("NVOF CUDA API unavailable");
-        checkOf(create(NV_OF_API_VERSION, &gpuApi), "Load GPU NVOF CUDA API");
-        checkOf(gpuApi.nvCreateOpticalFlowCuda(callerCtx, &gpuHandle), "Create GPU NVOF");
+        try {
+            checkCu(cuEventCreate(&gpuDoneEvent, CU_EVENT_DISABLE_TIMING),
+                    "Create GPU NVOF completion event");
+            gpuModule = LoadLibraryExW(L"nvofapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (!gpuModule)
+                throw std::runtime_error("NVIDIA optical flow driver nvofapi64.dll unavailable");
+            using Create = NV_OF_STATUS(NVOFAPI*)(uint32_t, NV_OF_CUDA_API_FUNCTION_LIST*);
+            const auto create =
+                reinterpret_cast<Create>(GetProcAddress(gpuModule, "NvOFAPICreateInstanceCuda"));
+            if (!create) throw std::runtime_error("NVOF CUDA API unavailable");
+            checkOf(create(NV_OF_API_VERSION, &gpuApi), "Load GPU NVOF CUDA API");
+            checkOf(gpuApi.nvCreateOpticalFlowCuda(callerCtx, &gpuHandle), "Create GPU NVOF");
 
-        uint32_t count = 0;
-        checkOf(
-            gpuApi.nvOFGetCaps(gpuHandle, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES, nullptr, &count),
-            "Query GPU NVOF grid count");
-        std::vector<uint32_t> supported(count);
-        checkOf(gpuApi.nvOFGetCaps(gpuHandle, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES,
-                                   supported.data(), &count),
-                "Query GPU NVOF grids");
-        gpuGrid = q >= 4 ? 2 : 4;
-        if (std::find(supported.begin(), supported.end(), static_cast<uint32_t>(gpuGrid)) ==
-            supported.end()) {
-            throw std::runtime_error(
-                "Selected NVOF quality grid unsupported; select another quality explicitly");
-        }
+            uint32_t count = 0;
+            checkOf(gpuApi.nvOFGetCaps(gpuHandle, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES, nullptr,
+                                       &count),
+                    "Query GPU NVOF grid count");
+            std::vector<uint32_t> supported(count);
+            checkOf(gpuApi.nvOFGetCaps(gpuHandle, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES,
+                                       supported.data(), &count),
+                    "Query GPU NVOF grids");
+            gpuGrid = q >= 4 ? 2 : 4;
+            if (std::find(supported.begin(), supported.end(), static_cast<uint32_t>(gpuGrid)) ==
+                supported.end()) {
+                throw std::runtime_error(
+                    "Selected NVOF quality grid unsupported; select another quality explicitly");
+            }
 
-        auto tryInit = [&](bool tryCost) -> bool {
-            NV_OF_INIT_PARAMS init{};
-            init.width = static_cast<uint32_t>(w);
-            init.height = static_cast<uint32_t>(h);
-            init.outGridSize = static_cast<NV_OF_OUTPUT_VECTOR_GRID_SIZE>(gpuGrid);
-            init.mode = NV_OF_MODE_OPTICALFLOW;
-            init.perfLevel = q == 1
-                                 ? NV_OF_PERF_LEVEL_FAST
-                                 : (q == 2 || q == 4 ? NV_OF_PERF_LEVEL_MEDIUM
-                                                     : NV_OF_PERF_LEVEL_SLOW);
-            init.enableOutputCost = tryCost ? NV_OF_TRUE : NV_OF_FALSE;
-            return gpuApi.nvOFInit(gpuHandle, &init) == NV_OF_SUCCESS;
-        };
+            auto tryInit = [&](bool tryCost) -> bool {
+                NV_OF_INIT_PARAMS init{};
+                init.width = static_cast<uint32_t>(w);
+                init.height = static_cast<uint32_t>(h);
+                init.outGridSize = static_cast<NV_OF_OUTPUT_VECTOR_GRID_SIZE>(gpuGrid);
+                init.mode = NV_OF_MODE_OPTICALFLOW;
+                init.perfLevel = q == 1
+                                     ? NV_OF_PERF_LEVEL_FAST
+                                     : (q == 2 || q == 4 ? NV_OF_PERF_LEVEL_MEDIUM
+                                                         : NV_OF_PERF_LEVEL_SLOW);
+                init.enableOutputCost = tryCost ? NV_OF_TRUE : NV_OF_FALSE;
+                return gpuApi.nvOFInit(gpuHandle, &init) == NV_OF_SUCCESS;
+            };
 
-        // Fast (q==1): single forward pass + cost; Balanced+ (q>=2): bidirectional + cost.
-        gpuBidirectional = (q >= 2);
-        if (tryInit(true)) {
-            gpuCostEnabled = true;
-        } else {
-            NV_OF_INIT_PARAMS init{};
-            init.width = static_cast<uint32_t>(w);
-            init.height = static_cast<uint32_t>(h);
-            init.outGridSize = static_cast<NV_OF_OUTPUT_VECTOR_GRID_SIZE>(gpuGrid);
-            init.mode = NV_OF_MODE_OPTICALFLOW;
-            init.perfLevel = q == 1
-                                 ? NV_OF_PERF_LEVEL_FAST
-                                 : (q == 2 || q == 4 ? NV_OF_PERF_LEVEL_MEDIUM
-                                                     : NV_OF_PERF_LEVEL_SLOW);
-            checkOf(gpuApi.nvOFInit(gpuHandle, &init), "Initialize GPU NVOF profile");
-            gpuCostEnabled = false;
-        }
+            // Fast (q==1): single forward pass + cost; Balanced+ (q>=2): bidirectional + cost.
+            gpuBidirectional = (q >= 2);
+            if (tryInit(true)) {
+                gpuCostEnabled = true;
+            } else {
+                NV_OF_INIT_PARAMS init{};
+                init.width = static_cast<uint32_t>(w);
+                init.height = static_cast<uint32_t>(h);
+                init.outGridSize = static_cast<NV_OF_OUTPUT_VECTOR_GRID_SIZE>(gpuGrid);
+                init.mode = NV_OF_MODE_OPTICALFLOW;
+                init.perfLevel = q == 1
+                                     ? NV_OF_PERF_LEVEL_FAST
+                                     : (q == 2 || q == 4 ? NV_OF_PERF_LEVEL_MEDIUM
+                                                         : NV_OF_PERF_LEVEL_SLOW);
+                checkOf(gpuApi.nvOFInit(gpuHandle, &init), "Initialize GPU NVOF profile");
+                gpuCostEnabled = false;
+            }
 
-        NV_OF_BUFFER_DESCRIPTOR desc{};
-        desc.width = static_cast<uint32_t>(w);
-        desc.height = static_cast<uint32_t>(h);
-        desc.bufferFormat = NV_OF_BUFFER_FORMAT_ABGR8;
-        desc.bufferUsage = NV_OF_BUFFER_USAGE_INPUT;
-        checkOf(gpuApi.nvOFCreateGPUBufferCuda(gpuHandle, &desc,
-                                               NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &gpuInput),
-                "Allocate GPU NVOF input");
-        checkOf(gpuApi.nvOFCreateGPUBufferCuda(gpuHandle, &desc,
-                                               NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &gpuReference),
-                "Allocate GPU NVOF reference");
-
-        const uint32_t sw = static_cast<uint32_t>((w + gpuGrid - 1) / gpuGrid);
-        const uint32_t sh = static_cast<uint32_t>((h + gpuGrid - 1) / gpuGrid);
-        desc.width = sw;
-        desc.height = sh;
-        desc.bufferFormat = NV_OF_BUFFER_FORMAT_SHORT2;
-        desc.bufferUsage = NV_OF_BUFFER_USAGE_OUTPUT;
-        checkOf(gpuApi.nvOFCreateGPUBufferCuda(gpuHandle, &desc,
-                                               NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &gpuOutput),
-                "Allocate GPU NVOF output");
-        if (gpuBidirectional) {
+            NV_OF_BUFFER_DESCRIPTOR desc{};
+            desc.width = static_cast<uint32_t>(w);
+            desc.height = static_cast<uint32_t>(h);
+            desc.bufferFormat = NV_OF_BUFFER_FORMAT_ABGR8;
+            desc.bufferUsage = NV_OF_BUFFER_USAGE_INPUT;
             checkOf(gpuApi.nvOFCreateGPUBufferCuda(gpuHandle, &desc,
-                                                   NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR,
-                                                   &gpuBackwardOutput),
-                    "Allocate GPU NVOF backward output");
-        }
-        if (gpuCostEnabled) {
-            desc.bufferFormat = NV_OF_BUFFER_FORMAT_UINT8;
-            desc.bufferUsage = NV_OF_BUFFER_USAGE_COST;
+                                                   NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &gpuInput),
+                    "Allocate GPU NVOF input");
+            checkOf(gpuApi.nvOFCreateGPUBufferCuda(
+                        gpuHandle, &desc, NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &gpuReference),
+                    "Allocate GPU NVOF reference");
+
+            const uint32_t sw = static_cast<uint32_t>((w + gpuGrid - 1) / gpuGrid);
+            const uint32_t sh = static_cast<uint32_t>((h + gpuGrid - 1) / gpuGrid);
+            desc.width = sw;
+            desc.height = sh;
+            desc.bufferFormat = NV_OF_BUFFER_FORMAT_SHORT2;
+            desc.bufferUsage = NV_OF_BUFFER_USAGE_OUTPUT;
             checkOf(gpuApi.nvOFCreateGPUBufferCuda(gpuHandle, &desc,
-                                                   NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &gpuCost),
-                    "Allocate GPU NVOF cost");
+                                                   NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &gpuOutput),
+                    "Allocate GPU NVOF output");
             if (gpuBidirectional) {
                 checkOf(gpuApi.nvOFCreateGPUBufferCuda(gpuHandle, &desc,
                                                        NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR,
-                                                       &gpuBackwardCost),
-                        "Allocate GPU NVOF backward cost");
+                                                       &gpuBackwardOutput),
+                        "Allocate GPU NVOF backward output");
             }
+            if (gpuCostEnabled) {
+                desc.bufferFormat = NV_OF_BUFFER_FORMAT_UINT8;
+                desc.bufferUsage = NV_OF_BUFFER_USAGE_COST;
+                checkOf(gpuApi.nvOFCreateGPUBufferCuda(gpuHandle, &desc,
+                                                       NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &gpuCost),
+                        "Allocate GPU NVOF cost");
+                if (gpuBidirectional) {
+                    checkOf(gpuApi.nvOFCreateGPUBufferCuda(gpuHandle, &desc,
+                                                           NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR,
+                                                           &gpuBackwardCost),
+                            "Allocate GPU NVOF backward cost");
+                }
+            }
+            gpuWidth = w;
+            gpuHeight = h;
+            gpuQuality = q;
+        } catch (...) {
+            destroyGpu();
+            throw;
         }
-        gpuWidth = w;
-        gpuHeight = h;
-        gpuQuality = q;
     }
 
     void executeGpuSparse(CUcontext callerCtx, CUstream stream, CUdeviceptr currRgba8,
                           CUdeviceptr prevRgba8, int w, int h, int q, NvofSparseGpuOutput& out) {
+        drainDeferredNvofCleanups(callerCtx);
         if (!gpuHandle || gpuContext != callerCtx || gpuWidth != w || gpuHeight != h ||
             gpuQuality != q) {
             initializeGpu(callerCtx, w, h, q);
@@ -346,6 +515,10 @@ struct OpticalFlow::Impl {
             }
         }
 
+        if (gpuDoneEvent && cuEventRecord(gpuDoneEvent, stream) == CUDA_SUCCESS) {
+            gpuDoneRecorded = true;
+        }
+
         out.grid = gpuGrid;
         out.sparseWidth = sw;
         out.sparseHeight = sh;
@@ -354,18 +527,35 @@ struct OpticalFlow::Impl {
     }
     void destroy() noexcept {
         if (context && cuCtxPushCurrent(context) == CUDA_SUCCESS) {
+            if (cpuStream) {
+                cuStreamSynchronize(cpuStream);
+            }
             for (auto buffer : {input, reference, output, backwardOutput, cost, backwardCost})
-                if (buffer) api.nvOFDestroyGPUBufferCuda(buffer);
-            if (handle) api.nvOFDestroy(handle);
+                if (buffer && api.nvOFDestroyGPUBufferCuda) api.nvOFDestroyGPUBufferCuda(buffer);
+            if (handle && api.nvOFDestroy) api.nvOFDestroy(handle);
+            if (cpuStream) {
+                cuStreamDestroy(cpuStream);
+                cpuStream = nullptr;
+            }
             CUcontext previous = nullptr;
             cuCtxPopCurrent(&previous);
         }
         input = reference = output = backwardOutput = cost = backwardCost = nullptr;
         handle = nullptr;
+        cpuStream = nullptr;
         bidirectional = false;
         costEnabled = false;
-        if (context) cuCtxDestroy(context);
+        if (context) {
+            if (cpuUsesPrimaryCtx) {
+                cuDevicePrimaryCtxRelease(cpuDevice);
+            } else {
+                cuCtxDestroy(context);
+            }
+        }
         context = nullptr;
+        cpuUsesPrimaryCtx = false;
+        cpuDevice = 0;
+        api = {};
         if (module) FreeLibrary(module);
         module = nullptr;
         width = height = quality = 0;
@@ -374,110 +564,129 @@ struct OpticalFlow::Impl {
 
     void initialize(int w, int h, int q) {
         destroy();
-        checkCu(cuInit(0), "Initialize optical flow CUDA driver");
-        CUdevice device = 0;
-        checkCu(cuDeviceGet(&device, 0), "Select optical flow CUDA device");
-        checkCu(cuCtxCreate(&context, CU_CTX_SCHED_BLOCKING_SYNC, device),
-                "Create optical flow context");
-        CUcontext popped = nullptr;
-        checkCu(cuCtxPopCurrent(&popped), "Restore caller CUDA context");
-        ContextScope scope(context);
-        module = LoadLibraryExW(L"nvofapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!module)
-            throw std::runtime_error("NVIDIA optical flow driver nvofapi64.dll unavailable");
-        using Create = NV_OF_STATUS(NVOFAPI*)(uint32_t, NV_OF_CUDA_API_FUNCTION_LIST*);
-        const auto create =
-            reinterpret_cast<Create>(GetProcAddress(module, "NvOFAPICreateInstanceCuda"));
-        if (!create) throw std::runtime_error("NVOF CUDA API unavailable");
-        checkOf(create(NV_OF_API_VERSION, &api), "Load NVOF CUDA API");
-        checkOf(api.nvCreateOpticalFlowCuda(context, &handle), "Create NVOF");
-        uint32_t count = 0;
-        checkOf(api.nvOFGetCaps(handle, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES, nullptr, &count),
-                "Query NVOF grid count");
-        std::vector<uint32_t> supported(count);
-        checkOf(api.nvOFGetCaps(handle, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES, supported.data(),
-                                &count),
-                "Query NVOF grids");
-        grid = q >= 4 ? 2 : 4;
-        if (std::find(supported.begin(), supported.end(), static_cast<uint32_t>(grid)) ==
-            supported.end())
-            throw std::runtime_error(
-                "Selected NVOF quality grid unsupported; select another quality explicitly");
-
-        auto tryInit = [&](bool tryCost) -> bool {
-            NV_OF_INIT_PARAMS init{};
-            init.width = static_cast<uint32_t>(w);
-            init.height = static_cast<uint32_t>(h);
-            init.outGridSize = static_cast<NV_OF_OUTPUT_VECTOR_GRID_SIZE>(grid);
-            init.mode = NV_OF_MODE_OPTICALFLOW;
-            init.perfLevel = q == 1
-                                 ? NV_OF_PERF_LEVEL_FAST
-                                 : (q == 2 || q == 4 ? NV_OF_PERF_LEVEL_MEDIUM
-                                                     : NV_OF_PERF_LEVEL_SLOW);
-            init.enableOutputCost = tryCost ? NV_OF_TRUE : NV_OF_FALSE;
-            return api.nvOFInit(handle, &init) == NV_OF_SUCCESS;
-        };
-
-        // Fast (q==1): single forward pass + cost; Balanced+ (q>=2): bidirectional + cost
-        // (matches GPU NVOF in initializeGpu).
-        bidirectional = (q >= 2);
-        if (tryInit(true)) {
-            costEnabled = true;
-        } else {
-            NV_OF_INIT_PARAMS init{};
-            init.width = static_cast<uint32_t>(w);
-            init.height = static_cast<uint32_t>(h);
-            init.outGridSize = static_cast<NV_OF_OUTPUT_VECTOR_GRID_SIZE>(grid);
-            init.mode = NV_OF_MODE_OPTICALFLOW;
-            init.perfLevel = q == 1
-                                 ? NV_OF_PERF_LEVEL_FAST
-                                 : (q == 2 || q == 4 ? NV_OF_PERF_LEVEL_MEDIUM
-                                                     : NV_OF_PERF_LEVEL_SLOW);
-            checkOf(api.nvOFInit(handle, &init), "Initialize NVOF profile");
-            costEnabled = false;
-        }
-
-        NV_OF_BUFFER_DESCRIPTOR desc{};
-        desc.width = static_cast<uint32_t>(w);
-        desc.height = static_cast<uint32_t>(h);
-        desc.bufferFormat = NV_OF_BUFFER_FORMAT_ABGR8;
-        desc.bufferUsage = NV_OF_BUFFER_USAGE_INPUT;
-        checkOf(
-            api.nvOFCreateGPUBufferCuda(handle, &desc, NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &input),
-            "Allocate NVOF input");
-        checkOf(api.nvOFCreateGPUBufferCuda(handle, &desc, NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR,
-                                            &reference),
-                "Allocate NVOF reference");
-
-        const uint32_t sw = static_cast<uint32_t>((w + grid - 1) / grid);
-        const uint32_t sh = static_cast<uint32_t>((h + grid - 1) / grid);
-        desc.width = sw;
-        desc.height = sh;
-        desc.bufferFormat = NV_OF_BUFFER_FORMAT_SHORT2;
-        desc.bufferUsage = NV_OF_BUFFER_USAGE_OUTPUT;
-        checkOf(
-            api.nvOFCreateGPUBufferCuda(handle, &desc, NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &output),
-            "Allocate NVOF output");
-        if (bidirectional) {
-            checkOf(api.nvOFCreateGPUBufferCuda(handle, &desc, NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR,
-                                                &backwardOutput),
-                    "Allocate NVOF backward output");
-        }
-        if (costEnabled) {
-            desc.bufferFormat = NV_OF_BUFFER_FORMAT_UINT8;
-            desc.bufferUsage = NV_OF_BUFFER_USAGE_COST;
-            checkOf(
-                api.nvOFCreateGPUBufferCuda(handle, &desc, NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &cost),
-                "Allocate NVOF cost");
-            if (bidirectional) {
-                checkOf(api.nvOFCreateGPUBufferCuda(
-                            handle, &desc, NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &backwardCost),
-                        "Allocate NVOF backward cost");
+        try {
+            checkCu(cuInit(0), "Initialize optical flow CUDA driver");
+            cpuDevice = selectCudaDeviceByLuid(hasSharedAdapterLuid, sharedAdapterLuid);
+            if (cuDevicePrimaryCtxRetain(&context, cpuDevice) == CUDA_SUCCESS && context) {
+                cpuUsesPrimaryCtx = true;
+            } else {
+                cpuUsesPrimaryCtx = false;
+                checkCu(cuCtxCreate(&context, CU_CTX_SCHED_BLOCKING_SYNC, cpuDevice),
+                        "Create optical flow context");
+                CUcontext popped = nullptr;
+                checkCu(cuCtxPopCurrent(&popped), "Restore caller CUDA context");
             }
+            ContextScope scope(context);
+            checkCu(cuStreamCreate(&cpuStream, CU_STREAM_DEFAULT),
+                    "Create optical flow CUDA stream");
+            module = LoadLibraryExW(L"nvofapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (!module)
+                throw std::runtime_error("NVIDIA optical flow driver nvofapi64.dll unavailable");
+            using Create = NV_OF_STATUS(NVOFAPI*)(uint32_t, NV_OF_CUDA_API_FUNCTION_LIST*);
+            const auto create =
+                reinterpret_cast<Create>(GetProcAddress(module, "NvOFAPICreateInstanceCuda"));
+            if (!create) throw std::runtime_error("NVOF CUDA API unavailable");
+            checkOf(create(NV_OF_API_VERSION, &api), "Load NVOF CUDA API");
+            checkOf(api.nvCreateOpticalFlowCuda(context, &handle), "Create NVOF");
+            uint32_t count = 0;
+            checkOf(
+                api.nvOFGetCaps(handle, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES, nullptr, &count),
+                "Query NVOF grid count");
+            std::vector<uint32_t> supported(count);
+            checkOf(api.nvOFGetCaps(handle, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES,
+                                    supported.data(), &count),
+                    "Query NVOF grids");
+            grid = q >= 4 ? 2 : 4;
+            if (std::find(supported.begin(), supported.end(), static_cast<uint32_t>(grid)) ==
+                supported.end())
+                throw std::runtime_error(
+                    "Selected NVOF quality grid unsupported; select another quality explicitly");
+
+            auto tryInit = [&](bool tryCost) -> bool {
+                NV_OF_INIT_PARAMS init{};
+                init.width = static_cast<uint32_t>(w);
+                init.height = static_cast<uint32_t>(h);
+                init.outGridSize = static_cast<NV_OF_OUTPUT_VECTOR_GRID_SIZE>(grid);
+                init.mode = NV_OF_MODE_OPTICALFLOW;
+                init.perfLevel = q == 1
+                                     ? NV_OF_PERF_LEVEL_FAST
+                                     : (q == 2 || q == 4 ? NV_OF_PERF_LEVEL_MEDIUM
+                                                         : NV_OF_PERF_LEVEL_SLOW);
+                init.enableOutputCost = tryCost ? NV_OF_TRUE : NV_OF_FALSE;
+                return api.nvOFInit(handle, &init) == NV_OF_SUCCESS;
+            };
+
+            // Fast (q==1): single forward pass + cost; Balanced+ (q>=2): bidirectional + cost
+            // (matches GPU NVOF in initializeGpu).
+            bidirectional = (q >= 2);
+            if (tryInit(true)) {
+                costEnabled = true;
+            } else {
+                NV_OF_INIT_PARAMS init{};
+                init.width = static_cast<uint32_t>(w);
+                init.height = static_cast<uint32_t>(h);
+                init.outGridSize = static_cast<NV_OF_OUTPUT_VECTOR_GRID_SIZE>(grid);
+                init.mode = NV_OF_MODE_OPTICALFLOW;
+                init.perfLevel = q == 1
+                                     ? NV_OF_PERF_LEVEL_FAST
+                                     : (q == 2 || q == 4 ? NV_OF_PERF_LEVEL_MEDIUM
+                                                         : NV_OF_PERF_LEVEL_SLOW);
+                checkOf(api.nvOFInit(handle, &init), "Initialize NVOF profile");
+                costEnabled = false;
+            }
+
+            if (api.nvOFSetIOCudaStreams && cpuStream) {
+                checkOf(api.nvOFSetIOCudaStreams(handle, cpuStream, cpuStream),
+                        "Set NVOF CUDA stream");
+            }
+
+            NV_OF_BUFFER_DESCRIPTOR desc{};
+            desc.width = static_cast<uint32_t>(w);
+            desc.height = static_cast<uint32_t>(h);
+            desc.bufferFormat = NV_OF_BUFFER_FORMAT_ABGR8;
+            desc.bufferUsage = NV_OF_BUFFER_USAGE_INPUT;
+            checkOf(api.nvOFCreateGPUBufferCuda(handle, &desc, NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR,
+                                                &input),
+                    "Allocate NVOF input");
+            checkOf(api.nvOFCreateGPUBufferCuda(handle, &desc, NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR,
+                                                &reference),
+                    "Allocate NVOF reference");
+
+            const uint32_t sw = static_cast<uint32_t>((w + grid - 1) / grid);
+            const uint32_t sh = static_cast<uint32_t>((h + grid - 1) / grid);
+            desc.width = sw;
+            desc.height = sh;
+            desc.bufferFormat = NV_OF_BUFFER_FORMAT_SHORT2;
+            desc.bufferUsage = NV_OF_BUFFER_USAGE_OUTPUT;
+            checkOf(api.nvOFCreateGPUBufferCuda(handle, &desc, NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR,
+                                                &output),
+                    "Allocate NVOF output");
+            if (bidirectional) {
+                checkOf(api.nvOFCreateGPUBufferCuda(handle, &desc,
+                                                    NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR,
+                                                    &backwardOutput),
+                        "Allocate NVOF backward output");
+            }
+            if (costEnabled) {
+                desc.bufferFormat = NV_OF_BUFFER_FORMAT_UINT8;
+                desc.bufferUsage = NV_OF_BUFFER_USAGE_COST;
+                checkOf(api.nvOFCreateGPUBufferCuda(handle, &desc,
+                                                    NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &cost),
+                        "Allocate NVOF cost");
+                if (bidirectional) {
+                    checkOf(api.nvOFCreateGPUBufferCuda(handle, &desc,
+                                                        NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR,
+                                                        &backwardCost),
+                            "Allocate NVOF backward cost");
+                }
+            }
+            width = w;
+            height = h;
+            quality = q;
+        } catch (...) {
+            destroy();
+            throw;
         }
-        width = w;
-        height = h;
-        quality = q;
     }
 
     MotionField nvidia(const std::vector<unsigned char>& current,
@@ -496,7 +705,11 @@ struct OpticalFlow::Impl {
             copy.dstPitch = stride.strideInfo[0].strideXInBytes;
             copy.WidthInBytes = static_cast<size_t>(w) * 4;
             copy.Height = static_cast<size_t>(h);
-            checkCu(cuMemcpy2D(&copy), "Upload NVOF frame");
+            if (api.nvOFSetIOCudaStreams && cpuStream) {
+                checkCu(cuMemcpy2DAsync(&copy, cpuStream), "Upload NVOF frame");
+            } else {
+                checkCu(cuMemcpy2D(&copy), "Upload NVOF frame");
+            }
         };
         upload(input, current);
         upload(reference, previous);
@@ -520,7 +733,11 @@ struct OpticalFlow::Impl {
             if (costEnabled) bwdOut.outputCostBuffer = backwardCost;
             checkOf(api.nvOFExecute(handle, &bwdIn, &bwdOut), "Estimate NVOF backward");
         }
-        checkCu(cuCtxSynchronize(), "Synchronize NVOF output");
+        if (api.nvOFSetIOCudaStreams && cpuStream) {
+            checkCu(cuStreamSynchronize(cpuStream), "Synchronize NVOF stream");
+        } else {
+            checkCu(cuCtxSynchronize(), "Synchronize NVOF output");
+        }
 
         const int sw = (w + grid - 1) / grid;
         const int sh = (h + grid - 1) / grid;
@@ -645,8 +862,10 @@ struct OpticalFlow::Impl {
 OpticalFlow::OpticalFlow() : impl_(std::make_unique<Impl>()) {}
 OpticalFlow::~OpticalFlow() = default;
 void OpticalFlow::setSharedDevice(ID3D12Device* device) {
+    impl_->hasSharedAdapterLuid = (device != nullptr);
+    impl_->sharedAdapterLuid = device ? device->GetAdapterLuid() : LUID{};
     impl_->amd.setSharedDevice(device);
-    impl_->laminar.setSharedDevice(device, device ? device->GetAdapterLuid() : LUID{});
+    impl_->laminar.setSharedDevice(device, impl_->sharedAdapterLuid);
 }
 const std::vector<float>& OpticalFlow::lastConfidence() const noexcept { return impl_->confidence; }
 void OpticalFlow::reset() {
@@ -702,6 +921,16 @@ MotionField OpticalFlow::estimate(std::span<const float> current, std::span<cons
         }
         hash ^= static_cast<std::uint64_t>(codec.inputEncoding) * 2654435761ULL;
         hash ^= codec.premultiplied ? 0x9e3779b97f4a7c15ULL : 0ULL;
+        auto mixFloat = [&](float v) noexcept {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            hash ^= bits;
+            hash *= 1099511628211ULL;
+        };
+        mixFloat(codec.paperWhiteScale);
+        mixFloat(codec.referenceWhiteNits);
+        mixFloat(codec.peakNits);
+        mixFloat(codec.hdrTransferStrength);
         return hash;
     };
 
@@ -721,13 +950,29 @@ MotionField OpticalFlow::estimate(std::span<const float> current, std::span<cons
     impl_->cachedProxyH = h;
 
     if (s.method == FlowMethod::Nvidia) {
-        impl_->lastCpuMethod = FlowMethod::Nvidia;
-        return impl_->nvidia(a, b, w, h, s.nvidiaQuality);
+        try {
+            auto result = impl_->nvidia(a, b, w, h, s.nvidiaQuality);
+            impl_->lastCpuMethod = FlowMethod::Nvidia;
+            impl_->lastLaminarQuality = -1;
+            return result;
+        } catch (...) {
+            impl_->lastCpuMethod = FlowMethod::None;
+            impl_->lastLaminarQuality = -1;
+            throw;
+        }
     }
     if (s.method == FlowMethod::Amd) {
         impl_->confidence.clear();
-        impl_->lastCpuMethod = FlowMethod::Amd;
-        return impl_->amd.estimate(a, b, w, h, s.amdQuality);
+        try {
+            auto result = impl_->amd.estimate(a, b, w, h, s.amdQuality);
+            impl_->lastCpuMethod = FlowMethod::Amd;
+            impl_->lastLaminarQuality = -1;
+            return result;
+        } catch (...) {
+            impl_->lastCpuMethod = FlowMethod::None;
+            impl_->lastLaminarQuality = -1;
+            throw;
+        }
     }
     if (s.method == FlowMethod::LaminarDis || s.method == FlowMethod::LaminarCpmLk) {
         impl_->confidence.clear();
@@ -747,5 +992,24 @@ MotionField OpticalFlow::estimate(std::span<const float> current, std::span<cons
         }
     }
     throw std::invalid_argument("Unknown optical flow method");
+}
+
+void drainDeferredOpticalFlowCleanupsOnUnload() noexcept {
+    std::vector<DeferredNvofCleanup> pending;
+    {
+        std::scoped_lock lock(deferredNvofMutex());
+        pending.swap(deferredNvofQueue());
+    }
+    for (auto& item : pending) {
+        if (item.ctx && cuCtxPushCurrent(item.ctx) == CUDA_SUCCESS) {
+            destroyNvofInCurrentContext(item);
+            CUcontext prev = nullptr;
+            cuCtxPopCurrent(&prev);
+        } else if (item.module) {
+            // Owning CUDA context is already destroyed; driver freed GPU buffers.
+            FreeLibrary(item.module);
+            item.module = nullptr;
+        }
+    }
 }
 }  // namespace resolve_dlss5

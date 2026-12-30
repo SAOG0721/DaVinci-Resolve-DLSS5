@@ -17,7 +17,7 @@ enum class NrPreset : int {
 };
 
 enum class ModelPreset : int {
-    Automatic = 0,   // DLL Default (Magpie 0.6.14 default)
+    Automatic = 0,   // DLL Default (Magpie 0.7.2 default)
     Ht = 1,          // HT (Balanced / Standard)
     CcSmallFp8 = 2,  // CC Small FP8 (Fast / Low VRAM)
 };

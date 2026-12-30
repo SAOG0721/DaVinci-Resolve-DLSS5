@@ -12,12 +12,25 @@ namespace row_detail {
 // A bounded private pool is shared by all effect instances. The caller also
 // works; small images and nested work stay serial. Never allocate a host-sized
 // set of threads for every frame or block the default Windows thread pool.
+// Destructor intentionally skips CloseThreadpool so DLL_PROCESS_DETACH never
+// deadlocks under the Windows loader lock; call shutdownParallelRowsPool() from
+// OfxActionUnload instead.
 class Pool {
    public:
+    SRWLOCK lock = SRWLOCK_INIT;
     PTP_POOL handle = nullptr;
     TP_CALLBACK_ENVIRON environment{};
     unsigned workers = 0;
-    Pool() noexcept {
+    bool initAttempted = false;
+
+    Pool() noexcept = default;
+    ~Pool() = default;
+    Pool(const Pool&) = delete;
+    Pool& operator=(const Pool&) = delete;
+
+    void initLocked() noexcept {
+        if (initAttempted) return;
+        initAttempted = true;
         const auto processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
         workers = processors > 1 ? std::min(processors - 1, 7UL) : 0;
         if (!workers) return;
@@ -30,11 +43,17 @@ class Pool {
         InitializeThreadpoolEnvironment(&environment);
         SetThreadpoolCallbackPool(&environment, handle);
     }
-    ~Pool() {
+
+    void shutdown() noexcept {
+        AcquireSRWLockExclusive(&lock);
         if (handle) {
             DestroyThreadpoolEnvironment(&environment);
             CloseThreadpool(handle);
+            handle = nullptr;
+            workers = 0;
         }
+        initAttempted = false;
+        ReleaseSRWLockExclusive(&lock);
     }
 };
 inline thread_local bool active = false;
@@ -44,11 +63,26 @@ inline Pool& sharedPool() noexcept {
 }
 }  // namespace row_detail
 
+inline void shutdownParallelRowsPool() noexcept { row_detail::sharedPool().shutdown(); }
+
 template <class F>
 void parallelRows(int height, std::size_t pixels, F&& operation) {
     static_assert(noexcept(operation(0)), "Row callbacks must not throw");
+    if (pixels < 65536 || height < 2 || row_detail::active) {
+        for (int y = 0; y < height; ++y) operation(y);
+        return;
+    }
     auto& pool = row_detail::sharedPool();
-    if (pixels < 65536 || height < 2 || row_detail::active || !pool.workers) {
+    AcquireSRWLockShared(&pool.lock);
+    if (!pool.initAttempted) {
+        ReleaseSRWLockShared(&pool.lock);
+        AcquireSRWLockExclusive(&pool.lock);
+        pool.initLocked();
+        ReleaseSRWLockExclusive(&pool.lock);
+        AcquireSRWLockShared(&pool.lock);
+    }
+    if (!pool.handle || !pool.workers) {
+        ReleaseSRWLockShared(&pool.lock);
         for (int y = 0; y < height; ++y) operation(y);
         return;
     }
@@ -72,6 +106,7 @@ void parallelRows(int height, std::size_t pixels, F&& operation) {
     };
     PTP_WORK work = CreateThreadpoolWork(callback, &context, &pool.environment);
     if (!work) {
+        ReleaseSRWLockShared(&pool.lock);
         context.run();
         return;
     }
@@ -79,5 +114,6 @@ void parallelRows(int height, std::size_t pixels, F&& operation) {
     context.run();
     WaitForThreadpoolWorkCallbacks(work, FALSE);
     CloseThreadpoolWork(work);
+    ReleaseSRWLockShared(&pool.lock);
 }
 }  // namespace resolve_dlss5

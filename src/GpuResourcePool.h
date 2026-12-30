@@ -56,6 +56,8 @@ class GpuResourcePool : public std::enable_shared_from_this<GpuResourcePool> {
     explicit GpuResourcePool(ID3D12Device* device, std::uint64_t budget = 512ULL * 1024 * 1024);
     Lease acquire(D3D12_RESOURCE_DESC description, D3D12_HEAP_TYPE heap, D3D12_HEAP_FLAGS flags,
                   D3D12_RESOURCE_STATES state);
+    void trimCompleted();
+    std::uint64_t budget() const;
     Stats stats() const;
 
    private:

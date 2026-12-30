@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -36,6 +37,7 @@ struct AntiFlickerStats {
 };
 // One committed frame and reusable scratch. Only the final signed correction
 // is stabilized; this class never reads earlier host frames or calls NGX.
+class GpuResourcePool;
 class TemporalGpu;
 class AntiFlicker {
    public:
@@ -44,7 +46,7 @@ class AntiFlicker {
                  std::span<const float> original, std::vector<float>& corrected,
                  std::span<const float> motionTopLeft = {});
     void invalidate();
-    void setGpuDevice(ID3D12Device*);
+    void setGpuDevice(ID3D12Device* device, std::shared_ptr<GpuResourcePool> sharedPool = nullptr);
     const AntiFlickerStats& stats() const { return stats_; }
 
    private:
@@ -62,5 +64,6 @@ class AntiFlicker {
     std::size_t budget_;
     AntiFlickerStats stats_;
     std::shared_ptr<TemporalGpu> gpu_;
+    const GpuResourcePool* gpuPoolTag_ = nullptr;
 };
 }  // namespace resolve_dlss5

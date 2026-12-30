@@ -20,28 +20,37 @@ Bring **DLSSNR** neural video enhancement into DaVinci Resolve as a native OpenF
 
 ## Highlights
 
-- **Built-in Project Laminar v0.5.0 Optical Flow (`DIS++` / `CPM-LK`)**: Statically compiled into `ResolveDlss5.ofx` with 19 embedded SM 5.0 compute shaders (zero extra DLLs beyond `nvngx_dlssnr.dll`, no NVOF hardware block or `nvofapi64.dll` dependency). Defaults to **`Laminar DIS++` (`Quality`)** via **zero-copy D3D11 ↔ D3D12 shared-fence interop** (accelerating both CUDA zero-copy and CPU fallback paths) with **1-frame instantaneous Scene Cut Detection (SCD)**, **1D periodic anti-shattering**, and **static HUD/title zero-drift lock**, alongside **NVIDIA Optical Flow**, **AMD FidelityFX**, and Fusion **`MotionVectors`**.
-- **Full GPU Zero-Copy Pipeline & Shader Optimizations**: Resolve CUDA VRAM connects directly to D3D12/D3D11 optical flow, DLSSNR, GPU anti-flicker, and **GPU Pass-Suffix Caching** (now active even when GPU Anti-flicker is enabled). Combined with the 15-pow neutral Oklab bypass, 12-iteration `MapLab` bisection, `10×10` LDS tiling in `PrepareResidual` and `TemporalShader`, 100%-scale single-pass direct composite, and a shared `GpuResourcePool`, the standalone RTX 5070 Ti GPU probe at `2160×2880 @ 75%` measures **`6.97 ms/frame` (`143.5 FPS`)** with default `Laminar DIS++ Quality` (`Fast`: **`5.99 ms` / `167.0 FPS`**) and **`1.16 ms` (`859.5 FPS`)** on paused GPU Pass-Suffix Cache hits.
+- **Built-in Project Laminar v0.5.0 Optical Flow (`DIS++` / `CPM-LK`)**: Statically compiled into `ResolveDlss5.ofx` with 27 embedded SM 5.0 compute shaders (zero extra DLLs beyond `nvngx_dlssnr.dll`, no NVOF hardware block or `nvofapi64.dll` dependency). Defaults to **`Laminar DIS++` (`Balanced`)** (`Quality` remains 1 click away for highest temporal stability) via **single-pass zero-copy D3D11 ↔ D3D12 shared-fence interop** (eliminating reference-frame fetches and 2× warmup runs on skipped frames/seeks, while also accelerating CPU fallback paths) with **1-frame instantaneous Scene Cut Detection (SCD)**, **1D periodic anti-shattering**, and **static HUD/title zero-drift lock**, alongside **NVIDIA Optical Flow**, **AMD FidelityFX**, and Fusion **`MotionVectors`**.
+- **Full GPU Zero-Copy Pipeline, Shader Speedups & VRAM Efficiency**: Resolve CUDA VRAM connects directly to D3D12/D3D11 optical flow, DLSSNR, GPU anti-flicker, and **GPU Pass-Suffix Caching** (active even when GPU Anti-flicker is enabled, and preserved across paused Pass 2/3 & post-processing tweaks). Combined with the 15-pow neutral Oklab bypass, 12-iteration `MapLab` bisection, `10×10` LDS tiling in `PrepareResidual` and `TemporalShader`, 100%-scale single-pass direct composite, lazy resource allocation, and a shared `GpuResourcePool`, the standalone RTX 5070 Ti GPU probe measures **`8.62 ms/frame` (`116.0 FPS`)** at **4K `3840×2160 @ 75%`** (**`6.29 ms` / `159.0 FPS`** at Portrait `2160×2880 @ 75%`) with default `Laminar DIS++ Balanced`, **`1.52 ms` (4K) / `1.16 ms` (`2160×2880`)** on paused GPU Pass-Suffix Cache hits, and **`-993 MiB`** lower dual-4K local VRAM (`4,947.8 MiB`).
 - **Magpie 0.7.2 HDR Scheme B & Full Color Pipeline**: Supports `sRGB`, `Rec.709 (Gamma 2.4)`, `Rec.2020 PQ`, `Rec.2020 HLG`, `Linear Rec.709`, and `Linear Rec.2020`. HDR spaces use **Log-sRGB proxy encoding + white-normalized linear Oklab residual shaping + Catmull-Rom HDR min/max anti-ringing + 100% direct linear backfill + white-normalized temporal guide `w/(1+|w|)`**, eliminating highlight banding/hue shifts while preserving wide-gamut values.
-- **One-Click Magpie 0.7.2 Preset & Seamless Backward Compatibility**: Adds an **`Apply Magpie 0.7.2 Preset`** push button under `Color & Tone` while keeping individual slider defaults neutral and appending new flow choices at the end so **v0.3–v0.5 saved DaVinci Resolve projects and Fusion compositions keep their exact serialized choice indices**; includes a draggable Viewer `Split View` wipe, 8 residual diagnostic views, and a one-click installer bundling the `310.9.16.0` community runtime.
+- **One-Click Magpie 0.7.2 Preset & Seamless Backward Compatibility**: Adds an **`Apply Magpie 0.7.2 Preset`** push button under `Color & Tone` (applying `CC Small FP8` + `Laminar DIS++ Balanced` + `Flow` anti-flicker and Magpie 0.7.2 protection tuning) while keeping individual slider defaults neutral and appending new flow choices at the end so **v0.3–v0.5 saved DaVinci Resolve projects and Fusion compositions keep their exact serialized choice indices**; includes a draggable Viewer `Split View` wipe, 8 residual diagnostic views, automatic TDR device-removed recovery, and a one-click installer bundling the `310.9.16.0` community runtime.
 
 <details>
-<summary>Expand: Standalone RTX 5070 Ti GPU Probe Benchmarks (2160×2880)</summary>
+<summary>Expand: Standalone RTX 5070 Ti GPU Probe Benchmarks (4K 3840×2160 & 2160×2880)</summary>
 
-Measured with the standalone GPU pipeline probe (`ResolveDlss5PerformanceProbe.exe 2160 2880 --gpu`) on an **RTX 5070 Ti**. These figures reflect standalone GPU zero-copy pipeline throughput and are distinct from live DaVinci Resolve host playback/Deliver frame rates:
+Measured with the standalone GPU pipeline probe (`ResolveDlss5PerformanceProbe.exe --gpu`, CUDA-D3D12 zero-copy) on an **RTX 5070 Ti**. These figures reflect standalone GPU pipeline throughput and are **distinct from live DaVinci Resolve GUI playback and Deliver export frame rates**:
 
-| Scenario (`2160×2880`, `75%` = `1620×2160`) | Time (ms) | Throughput (FPS) | Notes |
+#### 4K `3840×2160` (`--gpu`, `75%` = `2880×1620`)
+
+| Scenario (`3840×2160`) | Time (ms) | Throughput (FPS) | Notes |
 | :--- | :---: | :---: | --- |
-| **`Laminar DIS++ Fast` + DLSSNR @ 75%** | **5.99 ms** | **167.0 FPS** | Lowest-latency flow guidance |
-| **`Laminar DIS++ Balanced` + DLSSNR @ 75%** | **6.31 ms** | **158.5 FPS** | Forward-backward consistency + hole fill |
-| **`Laminar DIS++ Quality` + DLSSNR @ 75% (Default)** | **6.97 ms** | **143.5 FPS** | **32% faster** than v0.5.0 default `NVOF Balanced` (`10.27 ms`) |
-| **`Laminar CPM-LK Quality` + DLSSNR @ 75%** | **7.35 ms** | **136.1 FPS** | PatchMatch/JFA sharp motion boundaries |
-| **`NVOF Balanced` + DLSSNR @ 75%** | **8.35 ms** | **119.8 FPS** | Improved from `10.27 ms` in v0.5.0 |
-| **`Laminar DIS++ Quality` + DLSSNR @ 100%** (full-res) | **10.09 ms** | **99.2 FPS** | **33% faster** than v0.5.0 `NVOF Balanced` 100% (`14.99 ms`) |
-| **`NVOF Balanced` + DLSSNR @ 100%** (full-res) | **13.25 ms** | **75.5 FPS** | Improved from `14.99 ms` in v0.5.0 |
-| **HDR PQ (Scheme B, Flow=None) @ 75%** | **5.33 ms** | **187.8 FPS** | Log-sRGB + white-normalized linear backfill |
-| **SDR Frequency Split (Flow=None) @ 75% / 100%** | **5.23 / 7.47 ms** | **191.0 / 133.9 FPS** | `10×10` LDS tiling + 100% direct composite |
-| **Paused Tweak (GPU Pass-Suffix Cache Hit @ 75%)** | **1.16 ms** | **859.5 FPS** | Improved from `1.48 ms` in v0.5.0; now active with AF |
+| **`Laminar DIS++ Balanced` + DLSSNR @ 75% (Default)** | **8.62 ms** | **116.0 FPS** | Forward-backward consistency + single-pass zero-copy |
+| **`Laminar DIS++ Quality` + DLSSNR @ 75%** | **10.24 ms** | **97.7 FPS** | Finest `L1` refinement (1 click away for highest stability) |
+| **`Laminar DIS++ Quality` + DLSSNR @ 100%** (full-res) | **16.00 ms** | **62.5 FPS** | Full 4K neural inference + `L1` optical flow |
+| **`NVOF Balanced` + DLSSNR @ 75%** | **12.69 ms** | **78.8 FPS** | NVIDIA hardware optical flow (`4×4 / MEDIUM`) |
+| **Frequency Split (No Flow) @ 75% / 100%** | **8.28 / 11.40 ms** | **120.8 / 87.7 FPS** | `10×10` LDS tiling + 100% direct composite |
+| **Paused Tweak (Pass-Suffix Cache Hit @ 75%)** | **1.52 ms** | **657.9 FPS** | Active even with GPU Anti-flicker & post-processing edits |
+
+#### Portrait `2160×2880` (`--gpu`, `75%` = `1620×2160`)
+
+| Scenario (`2160×2880`) | Time (ms) | Throughput (FPS) | Notes |
+| :--- | :---: | :---: | --- |
+| **`Laminar DIS++ Balanced` + DLSSNR @ 75% (Default)** | **6.29 ms** | **159.0 FPS** | **39% faster** than v0.5.0 default `NVOF Balanced` (`10.27 ms`) |
+| **`Laminar DIS++ Quality` + DLSSNR @ 100%** (full-res) | **10.13 ms** | **98.7 FPS** | **32% faster** than v0.5.0 `NVOF Balanced` 100% (`14.99 ms`) |
+| **Frequency Split (No Flow) @ 75% / 100%** | **5.29 / 7.68 ms** | **189.0 / 130.2 FPS** | `10×10` LDS tiling + 100% direct composite |
+| **Paused Tweak (Pass-Suffix Cache Hit @ 75%)** | **1.16 ms** | **862.1 FPS** | Improved from `1.48 ms` in v0.5.0; now active with AF |
+
+- **Multi-Instance 4K VRAM & Stability (`3840×2160`)**: **`4,947.8 MiB`** dual-instance local VRAM (**`-993 MiB`**, down from `5,941 MiB`); 9-instance 4K LRU residency stress test peaks at **`1,917.8 / 6,144.0 MiB`** pooled (**`6,225.1 MiB`** total VRAM, keeping the 2 hottest instances warm while sharing `NeuralGpuPipeline` & `LaminarFlow`), **`0.0 MiB`** UI-thread CUDA bridge teardown leak, and **`0`** D3D12 Debug Layer errors.
 
 </details>
 
@@ -119,16 +128,16 @@ C:\Program Files\Common Files\OFX\Plugins\ResolveDlss5.ofx.bundle\
 3. **4K / High-Resolution Performance Tips**:
    - Lower **Inference Scale (%)** under **Neural Passes & Scale** to **`50%–75%`** for a major speedup with minimal detail loss.
    - Switch **Model Preset** to **`CC Small FP8 (Fast)`** (or use `Apply Magpie 0.7.2 Preset`) for lower VRAM and faster inference.
-   - Switch **Laminar Flow Quality** to **`Fast`**, or set **Flow Method** to **`None`** on locked-off tripod shots.
+   - **Laminar Flow Quality** defaults to **`Balanced`** (`Quality` remains 1 click away for highest temporal stability; switch to **`Fast`** for lowest latency, or set **Flow Method** to **`None`** on locked-off tripod shots).
 
 | Inspector Section | Main Controls |
 | --- | --- |
 | **Top Quick Bar** | `Input Encoding` (6 SDR/HDR spaces), `Model Preset`, `Overall Strength`, `Output Mix` |
-| **Color & Tone** | `Apply Magpie 0.7.2 Preset` (one-click profile), `Chroma Strength`, `Lightness`, `Midtone`, `Shadow / Darkening`, `Highlight / Brightening` |
+| **Color & Tone** | `Apply Magpie 0.7.2 Preset` (one-click profile incl. `Balanced` flow), `Chroma Strength`, `Lightness`, `Midtone`, `Shadow / Darkening`, `Highlight / Brightening` |
 | **Protection & Frequency** | `Chroma / Hue / Shadow / Highlight Protection`, `Overcorrection Limit`, `Low / High Frequency` |
 | **Neural Passes & Scale** | `Pass Count` (1–3), `Inference Scale (%)` (25–100%), per-pass `Style / Intensity / Local Tone / Structure / Skin / Auto Mask / UI Correction` |
 | **HDR Reference** | Shown automatically for PQ / HLG / Linear (HDR Scheme B): `Reference White`, `Peak Luminance`, `Paper-White Scale`, `HDR Strength` |
-| **Motion & Anti-flicker** | `Flow Method` (`None` / `AMD FidelityFX` / `NVIDIA Optical Flow` / **`Laminar DIS++` [Default]** / **`Laminar CPM-LK`**), quality presets (`Fast / Balanced / Quality`, etc.), Fusion-only `External MV`, 5 `Anti-flicker` modes + `AF Flow Provider` |
+| **Motion & Anti-flicker** | `Flow Method` (`None` / `AMD FidelityFX` / `NVIDIA Optical Flow` / **`Laminar DIS++` [Default]** / **`Laminar CPM-LK`**), quality presets (`Fast / Balanced [Default] / Quality`, etc.), Fusion-only `External MV`, 5 `Anti-flicker` modes + `AF Flow Provider` |
 | **Compare & Diagnostics** | `Output View` (with draggable `Split View`), `Residual Diagnostic` (8 maps), `Premultiplied Alpha`, `Runtime Status`, `Enable NR`, `Reset History` |
 
 <details>

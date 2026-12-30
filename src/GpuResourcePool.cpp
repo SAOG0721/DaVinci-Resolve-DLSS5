@@ -2,8 +2,10 @@
 #include "GpuResourcePool.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 namespace resolve_dlss5 {
 namespace {
@@ -18,7 +20,7 @@ bool equal(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) {
 bool complete(ID3D12Fence* fence, std::uint64_t value) {
     if (!fence) return value == 0;
     const auto done = fence->GetCompletedValue();
-    return done != std::numeric_limits<std::uint64_t>::max() && done >= value;
+    return done == std::numeric_limits<std::uint64_t>::max() || done >= value;
 }
 }  // namespace
 GpuResourcePool::Lease::Lease(std::shared_ptr<GpuResourcePool> pool, std::unique_ptr<Slot> slot)
@@ -43,6 +45,22 @@ GpuResourcePool::GpuResourcePool(ID3D12Device* device, std::uint64_t budget)
 GpuResourcePool::Stats GpuResourcePool::stats() const {
     std::scoped_lock lock(mutex_);
     return stats_;
+}
+std::uint64_t GpuResourcePool::budget() const {
+    std::scoped_lock lock(mutex_);
+    return budget_;
+}
+void GpuResourcePool::trimCompleted() {
+    std::scoped_lock lock(mutex_);
+    for (auto i = idle_.begin(); i != idle_.end();) {
+        if (complete((*i)->fence.Get(), (*i)->completion)) {
+            stats_.bytes -= (*i)->bytes;
+            i = idle_.erase(i);
+            ++stats_.evictions;
+        } else {
+            ++i;
+        }
+    }
 }
 void GpuResourcePool::retire(std::unique_ptr<Slot> slot) {
     std::scoped_lock lock(mutex_);
@@ -71,6 +89,8 @@ GpuResourcePool::Lease GpuResourcePool::acquire(D3D12_RESOURCE_DESC description,
             equal(p.description, description) && complete(p.fence.Get(), p.completion)) {
             auto slot = std::move(*i);
             idle_.erase(i);
+            slot->fence.Reset();
+            slot->completion = 0;
             slot->generation = ++generation_;
             ++stats_.hits;
             return Lease(shared_from_this(), std::move(slot));
@@ -80,9 +100,29 @@ GpuResourcePool::Lease GpuResourcePool::acquire(D3D12_RESOURCE_DESC description,
     if (allocation.SizeInBytes == std::numeric_limits<std::uint64_t>::max())
         throw std::runtime_error("Invalid GPU resource extent");
     evictCompleted(allocation.SizeInBytes);
-    if (allocation.SizeInBytes > budget_ || stats_.bytes > budget_ - allocation.SizeInBytes)
-        throw std::runtime_error(
-            "GPU lease budget exhausted; in-flight resources cannot be reclaimed");
+    if (allocation.SizeInBytes > budget_ || stats_.bytes > budget_ - allocation.SizeInBytes) {
+        std::uint64_t idleCompletedBytes = 0;
+        std::uint64_t inFlightIdleBytes = 0;
+        for (const auto& entry : idle_) {
+            if (complete(entry->fence.Get(), entry->completion)) {
+                idleCompletedBytes += entry->bytes;
+            } else {
+                inFlightIdleBytes += entry->bytes;
+            }
+        }
+        const std::uint64_t idleBytes = idleCompletedBytes + inFlightIdleBytes;
+        const std::uint64_t activeBytes =
+            stats_.bytes >= idleBytes ? (stats_.bytes - idleBytes) : 0;
+        constexpr double kMiB = 1024.0 * 1024.0;
+        char msg[256]{};
+        std::snprintf(msg, sizeof(msg),
+                      "GPU lease budget exhausted; in-flight resources cannot be reclaimed "
+                      "(needed=%.1f MiB, active=%.1f MiB, idle=%.1f MiB, inFlightIdle=%.1f MiB, "
+                      "total=%.1f MiB, budget=%.1f MiB)",
+                      allocation.SizeInBytes / kMiB, activeBytes / kMiB, idleCompletedBytes / kMiB,
+                      inFlightIdleBytes / kMiB, stats_.bytes / kMiB, budget_ / kMiB);
+        throw std::runtime_error(msg);
+    }
     auto slot = std::make_unique<Slot>();
     slot->description = description;
     slot->heap = heap;

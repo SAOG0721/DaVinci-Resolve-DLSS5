@@ -4,15 +4,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "AntiFlicker.h"
 #include "ColorPipeline.h"
@@ -124,6 +127,27 @@ constexpr char kMotionClip[] = "MotionVectors";
 constexpr bool kSupportsTiles = false;
 constexpr bool kSupportsMultiResolution = false;
 constexpr bool kSupportsMultipleClipPars = false;
+constexpr std::size_t kMaxWarmGpuInstances = 2;
+constexpr auto kGpuFailureCooldown = std::chrono::milliseconds(1500);
+
+bool containsAsciiCaseInsensitive(const std::string& haystack, const char* needle) noexcept {
+    if (!needle || !*needle) return false;
+    const std::size_t needleLen = std::strlen(needle);
+    if (needleLen > haystack.size()) return false;
+    const auto it = std::search(
+        haystack.begin(), haystack.end(), needle, needle + needleLen,
+        [](unsigned char a, unsigned char b) noexcept {
+            return std::tolower(a) == std::tolower(b);
+        });
+    return it != haystack.end();
+}
+
+resolve_dlss5::Feature18Settings makeTemporalNrKey(resolve_dlss5::Feature18Settings s) noexcept {
+    s.detail = {};
+    s.hdrTransferStrength = 1.0f;
+    for (int i = std::max(0, s.passCount - 1); i < 2; ++i) s.additionalPasses[i] = {};
+    return s;
+}
 
 enum class OutputView : int {
     Processed = 0,
@@ -165,6 +189,39 @@ bool isLaminarFlow(resolve_dlss5::FlowMethod m) noexcept {
 bool isZeroCopyGpuFlow(resolve_dlss5::FlowMethod m) noexcept {
     return m == resolve_dlss5::FlowMethod::Nvidia || isLaminarFlow(m);
 }
+
+struct ScopedAtomicFlag final {
+    std::atomic<bool>& flag;
+    explicit ScopedAtomicFlag(std::atomic<bool>& target) noexcept : flag(target) {
+        flag.store(true, std::memory_order_release);
+    }
+    ~ScopedAtomicFlag() { flag.store(false, std::memory_order_release); }
+    ScopedAtomicFlag(const ScopedAtomicFlag&) = delete;
+    ScopedAtomicFlag& operator=(const ScopedAtomicFlag&) = delete;
+};
+
+struct ScopedEditBlock final {
+    OFX::ParamSet* params = nullptr;
+    bool active = false;
+    ScopedEditBlock(OFX::ParamSet* paramSet, const char* label) : params(paramSet) {
+        if (params && OFX::Private::gParamSuite &&
+            OFX::Private::gParamSuite->paramEditBegin &&
+            OFX::Private::gParamSuite->paramEditEnd) {
+            params->beginEditBlock(label);
+            active = true;
+        }
+    }
+    ~ScopedEditBlock() {
+        if (active && params) {
+            try {
+                params->endEditBlock();
+            } catch (...) {
+            }
+        }
+    }
+    ScopedEditBlock(const ScopedEditBlock&) = delete;
+    ScopedEditBlock& operator=(const ScopedEditBlock&) = delete;
+};
 
 int activeFlowQualityFor(const resolve_dlss5::FlowSettings& f) noexcept {
     switch (f.method) {
@@ -210,17 +267,30 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
           runtimeStatus_(fetchStringParam(kParamRuntimeStatus)),
           reset_(fetchPushButtonParam(kParamReset)),
           legacyInputEncoding_(fetchChoiceParam(kParamLegacyInputEncoding)),
+          cudaBridge_(std::make_unique<resolve_dlss5::CudaD3D12Bridge>()),
           runtime_(std::make_unique<resolve_dlss5::Feature18Runtime>()),
-          cudaBridge_(std::make_unique<resolve_dlss5::CudaD3D12Bridge>()) {
+          slot_(std::make_shared<InstanceSlot>(this)) {
         detectResolvePage();
         refreshParameterVisibility(false, 0.0);
         updateRuntimeStatusLabel();
+        registerInstance(slot_);
         resolve_dlss5::writeDiagnosticLog("OFX effect instance created (page=" + resolvePage_ +
                                           ", fusionUi=" + (isFusionContext() ? "1" : "0") + ")");
     }
 
     ~ResolveDlss5Plugin() override {
+        {
+            std::scoped_lock lock(slot_->renderMutex);
+            slot_->owner = nullptr;
+            slot_->gpuResident.store(false, std::memory_order_release);
+        }
+        unregisterInstance(slot_);
+        gpuTemporal_.reset();
         cudaBridge_.reset();
+        antiFlicker_.setGpuDevice(nullptr);
+        antiFlicker_.invalidate();
+        flow_.reset();
+        runtime_.reset();
         resolve_dlss5::writeDiagnosticLog("OFX effect instance destroyed");
     }
 
@@ -232,28 +302,74 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
     }
 
     void render(const OFX::RenderArguments& arguments) override {
-        std::scoped_lock lock(stateMutex_);
-        const bool preview = arguments.interactiveRenderStatus || sequenceInteractive_;
-        renderStage_ = "render-arguments";
-        renderBounds_ = {};
-        renderOutputBounds_ = {};
-        lastTemporalFps_ = 0;
-        frameRateSource_ = "unused";
-        try {
-            renderFrame(arguments, preview);
-            clearRuntimeMessage();
-        } catch (const std::exception& error) {
-            const auto* suite = dynamic_cast<const OFX::Exception::Suite*>(&error);
-            const int status = suite ? suite->status() : kOfxStatFailed;
-            reportRuntimeError(arguments, preview, status, error.what());
-            resetAfterFailure();
-            if (preview && copyPreviewSource(arguments)) return;
-            OFX::throwSuiteStatusException(status);
-        } catch (...) {
-            reportRuntimeError(arguments, preview, kOfxStatFailed, "Unknown render exception");
-            resetAfterFailure();
-            OFX::throwSuiteStatusException(kOfxStatFailed);
+        const bool preview = arguments.interactiveRenderStatus ||
+                             sequenceInteractive_.load(std::memory_order_acquire);
+        bool succeeded = false;
+        int errorStatus = kOfxStatOK;
+        std::string errorStage = "render-arguments";
+        std::string errorMsg;
+        bool previewCopied = false;
+        std::string pendingWarning;
+        bool clearWarning = false;
+
+        {
+            std::unique_lock<std::mutex> lock(slot_->renderMutex);
+            renderStage_ = "render-arguments";
+            renderBounds_ = {};
+            renderOutputBounds_ = {};
+            lastTemporalFps_ = 0;
+            frameRateSource_ = "unused";
+            pendingTemporalWarning_.clear();
+            clearTemporalWarning_ = false;
+            try {
+                renderFrame(arguments, preview);
+                succeeded = true;
+                pendingWarning = pendingTemporalWarning_;
+                clearWarning = clearTemporalWarning_;
+            } catch (const std::exception& error) {
+                const auto* suite = dynamic_cast<const OFX::Exception::Suite*>(&error);
+                errorStatus = suite ? suite->status() : kOfxStatFailed;
+                errorStage = renderStage_ ? renderStage_ : "render";
+                errorMsg = error.what();
+                resetAfterFailure();
+                if (preview && copyPreviewSource(arguments)) {
+                    previewCopied = true;
+                }
+            } catch (...) {
+                errorStatus = kOfxStatFailed;
+                errorStage = renderStage_ ? renderStage_ : "render";
+                errorMsg = "Unknown render exception";
+                resetAfterFailure();
+            }
         }
+
+        if (succeeded) {
+            if (degradedPassthrough_.exchange(false, std::memory_order_acq_rel)) {
+                resolve_dlss5::writeDiagnosticLog(
+                    "Degraded preview passthrough cleared; render recovered");
+            }
+            if (!pendingWarning.empty()) {
+                emitTemporalWarning(pendingWarning);
+            } else if (clearWarning) {
+                clearTemporalWarningState();
+            }
+            clearRuntimeMessage();
+            clearErrorStatusOverride();
+            updateRuntimeStatusLabel();
+            return;
+        }
+
+        reportRuntimeError(arguments, preview, errorStatus, errorStage, errorMsg);
+        setErrorStatusOverride(errorMsg);
+        updateRuntimeStatusLabel();
+        if (previewCopied) {
+            if (!degradedPassthrough_.exchange(true, std::memory_order_acq_rel)) {
+                resolve_dlss5::writeDiagnosticLog("Degraded preview passthrough active: " +
+                                                  errorStage + ": " + errorMsg);
+            }
+            return;
+        }
+        OFX::throwSuiteStatusException(errorStatus);
     }
 
     void renderFrame(const OFX::RenderArguments& arguments, bool preview) {
@@ -305,6 +421,27 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
             !settings.enabled || view == static_cast<int>(OutputView::Original) ||
             (!diagActive && view == static_cast<int>(OutputView::Processed) &&
              (mix == 0.0 || settings.detail.strength == 0.0f));
+        const int passthroughReason =
+            !settings.enabled
+                ? 1
+                : (view == static_cast<int>(OutputView::Original)
+                       ? 2
+                       : ((!diagActive && view == static_cast<int>(OutputView::Processed) &&
+                           mix == 0.0)
+                              ? 3
+                              : ((!diagActive && view == static_cast<int>(OutputView::Processed) &&
+                                  settings.detail.strength == 0.0f)
+                                     ? 4
+                                     : 0)));
+        if (passthroughReason != lastPassthroughReason_) {
+            lastPassthroughReason_ = passthroughReason;
+            static constexpr const char* kBypassLabels[] = {"active", "enabled=0", "view=Original",
+                                                            "mix=0", "strength=0"};
+            resolve_dlss5::writeDiagnosticLog(
+                std::string("Render passthrough state -> ") + kBypassLabels[passthroughReason] +
+                " (time=" + std::to_string(arguments.time) +
+                ", CUDA=" + std::to_string(arguments.isEnabledCudaRender) + ")");
+        }
 
         // --- Fast Path: Resolve CUDA <-> D3D12 Zero-CPU-Copy GPU Bridge ---
         if (arguments.isEnabledCudaRender) {
@@ -321,6 +458,13 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
             const auto dstDev = reinterpret_cast<CUdeviceptr>(destination->getPixelData());
 
             if (passthrough) {
+                consumePendingInvalidationsLocked();
+                gpuTemporal_.reset();
+                lastGpuTemporalValid_ = false;
+                antiFlicker_.setGpuDevice(nullptr);
+                antiFlicker_.invalidate();
+                if (!stagingSrc_.empty()) std::vector<float>().swap(stagingSrc_);
+                if (!stagingDst_.empty()) std::vector<float>().swap(stagingDst_);
                 CUDA_MEMCPY2D copy{};
                 copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
                 copy.srcDevice = srcDev;
@@ -347,28 +491,32 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
                 fullFrameWindow && !flow.external &&
                 (demand.method == resolve_dlss5::FlowMethod::None || gpuFlowActive);
             if (canUseZeroCopyGpu) {
-                if (resetRequested_) {
-                    timeline_.invalidate();
-                    runtime_->reset();
-                    cudaBridge_->reset();
-                    flow_.reset();
-                    guidance_.invalidate();
-                    sharedMotion_.reset();
-                    antiFlicker_.invalidate();
-                    gpuTemporal_.reset();
-                    lastCudaTimeValid_ = false;
-                    lastGpuTemporalValid_ = false;
-                    resetRequested_ = false;
+                const auto paramEpoch = paramChangeEpoch_.load(std::memory_order_acquire);
+                if (!lastGpuFailureError_.empty() && Clock::now() < gpuFailureCooldownUntil_ &&
+                    lastGpuFailureEpoch_ == paramEpoch &&
+                    std::abs(arguments.time - lastGpuFailureFrameTime_) < 1e-6) {
+                    renderStage_ = "cuda-gpu-bridge";
+                    throw std::runtime_error(lastGpuFailureError_);
                 }
-                const double step =
-                    demand.method != resolve_dlss5::FlowMethod::None
-                        ? 1.0
-                        : (preview ? 1.0 : sequenceFrameStep_);
+                const bool forceHistoryReset = consumePendingInvalidationsLocked();
+                if (!stagingSrc_.empty()) std::vector<float>().swap(stagingSrc_);
+                if (!stagingDst_.empty()) std::vector<float>().swap(stagingDst_);
+                if (antiFlicker_.stats().bytes > 0 || antiFlicker_.stats().gpuBytes > 0) {
+                    antiFlicker_.setGpuDevice(nullptr);
+                    antiFlicker_.invalidate();
+                }
+
+                markActiveAndEvictIdlePeersLocked(kMaxWarmGpuInstances);
+
+                const double seqStep = sequenceFrameStep_.load(std::memory_order_acquire);
+                const double step = demand.method != resolve_dlss5::FlowMethod::None
+                                        ? 1.0
+                                        : (preview ? 1.0 : seqStep);
                 const bool sameFrame =
                     lastCudaTimeValid_ && std::abs(arguments.time - lastCudaTime_) < 1e-6;
                 const bool sequential =
                     lastCudaTimeValid_ && std::abs(arguments.time - lastCudaTime_ - step) < 1e-6;
-                const bool resetHistory = !sameFrame && !sequential;
+                bool attemptResetHistory = forceHistoryReset || (!sameFrame && !sequential);
 
                 const double refTime =
                     gpuFlowActive ? referenceTime(arguments.time) : arguments.time;
@@ -376,123 +524,20 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
                 const int activeFlowQuality = activeFlowQualityFor(demand);
 
                 resolve_dlss5::GpuFrameCacheKey cacheKey{};
-                cacheKey.valid = true;
                 cacheKey.time = arguments.time;
                 try {
                     cacheKey.uniqueId = source->getUniqueIdentifier();
                 } catch (...) {
                     cacheKey.uniqueId.clear();
                 }
+                cacheKey.valid = !cacheKey.uniqueId.empty();
                 cacheKey.width = width;
                 cacheKey.height = height;
                 cacheKey.flowMethod = static_cast<int>(demand.method);
                 cacheKey.flowQuality = activeFlowQuality;
                 cacheKey.hasRef = hasPrevFrame;
 
-                const bool willHitCache =
-                    cacheKey.valid &&
-                    runtime_->canHitGpuPassCache(cacheKey, settings, resetHistory);
-
-                std::unique_ptr<OFX::Image> refImage;
-                resolve_dlss5::CudaBridgeNvofRequest nvofReq{};
-                if (gpuFlowActive && !willHitCache) {
-                    nvofReq.enabled = true;
-                    nvofReq.opticalFlow =
-                        demand.method == resolve_dlss5::FlowMethod::Nvidia ? &flow_ : nullptr;
-                    nvofReq.method = demand.method;
-                    nvofReq.quality = demand.nvidiaQuality;
-                    nvofReq.laminarQuality = demand.laminarQuality;
-                    nvofReq.hasPrevFrame = hasPrevFrame;
-                    nvofReq.time = arguments.time;
-                    nvofReq.frameStep = step;
-                    if (hasPrevFrame &&
-                        !cudaBridge_->canReusePrevProxy(arguments.time, step, width, height,
-                                                        settings, resetHistory, demand.method,
-                                                        activeFlowQuality)) {
-                        renderStage_ = "fetch-cuda-reference";
-                        refImage.reset(sourceClip_->fetchImage(refTime));
-                        validateImage(refImage.get());
-                        const auto rb = refImage->getBounds();
-                        if (rb.x1 == bounds.x1 && rb.x2 == bounds.x2 && rb.y1 == bounds.y1 &&
-                            rb.y2 == bounds.y2 && refImage->getRowBytes() >= width * 16) {
-                            nvofReq.refPtr = reinterpret_cast<CUdeviceptr>(refImage->getPixelData());
-                            nvofReq.refRowBytes = refImage->getRowBytes();
-                        }
-                    }
-                }
-
-                const GpuTemporalEncodingKey currentTempEnc{
-                    settings.inputEncoding, settings.paperWhiteScale, settings.referenceWhiteNits,
-                    settings.peakNits,      settings.premultiplied,   settings.hdrTransferStrength};
-
-                resolve_dlss5::GpuTemporalInput gpuTemp{};
-                bool afGpuReady = false;
-                if (afActive) {
-                    const double fps = temporalFrameRate();
-                    const double par = source->getPixelAspectRatio();
-                    if (fps > 0 && std::isfinite(par) && par > 0) {
-                        if (!runtime_->deviceForPostprocessing()) runtime_->ensureDevice();
-                        if (auto* dev = runtime_->deviceForPostprocessing()) {
-                            if (!gpuTemporal_ || gpuTemporal_->device() != dev) {
-                                gpuTemporal_ = std::make_shared<resolve_dlss5::TemporalGpu>(
-                                    dev, runtime_->resourcePool());
-                                lastGpuTemporalValid_ = false;
-                            }
-                            const bool sameTemporalState =
-                                lastGpuTemporalValid_ && !resetHistory &&
-                                lastGpuTemporalWidth_ == width &&
-                                lastGpuTemporalHeight_ == height &&
-                                lastGpuTemporalSettings_ == temporal &&
-                                lastGpuTemporalDetail_ == settings.detail &&
-                                lastGpuTemporalEncoding_ == currentTempEnc;
-                            const bool afSameFrameReuse =
-                                sameTemporalState && sameFrame && willHitCache &&
-                                std::abs(arguments.time - lastGpuTemporalTime_) < 1e-6 &&
-                                lastGpuTemporalUniqueId_ == cacheKey.uniqueId &&
-                                lastGpuTemporalFlowMethod_ == demand.method &&
-                                lastGpuTemporalFlowQuality_ == activeFlowQuality;
-                            const double dt =
-                                lastGpuTemporalValid_ ? (arguments.time - lastGpuTemporalTime_) / fps
-                                                      : 0.0;
-                            const bool afContinuous =
-                                sameTemporalState && !afSameFrameReuse && dt > 0 &&
-                                std::abs(arguments.time - lastGpuTemporalTime_ - step) < 1e-6 &&
-                                (!resolve_dlss5::needsTemporalMotion(temporal.mode) ||
-                                 (hasPrevFrame && std::abs(step - 1.0) < 1e-6));
-                            const float afWeight =
-                                afContinuous ? static_cast<float>(
-                                                   std::exp(-dt / temporal.responseSeconds))
-                                             : 0.0f;
-                            auto tempGpuPtr = gpuTemporal_;
-                            gpuTemp.enabled = true;
-                            gpuTemp.isFlowPlus =
-                                (temporal.mode == resolve_dlss5::AntiFlickerMode::FlowPlus);
-                            gpuTemp.needsMotion = resolve_dlss5::needsTemporalMotion(temporal.mode);
-                            gpuTemp.reuseLastDelta = afSameFrameReuse;
-                            gpuTemp.recordCallback =
-                                [tempGpuPtr, width, height, temporal, afWeight, dt, afContinuous](
-                                    ID3D12GraphicsCommandList* cmd, ID3D12Resource* currentDeltaBuf,
-                                    ID3D12Resource* guideBuf, ID3D12Resource* fullMotionBuf,
-                                    ID3D12Resource* deltaOutBuf, ID3D12Fence* fence,
-                                    std::uint64_t fenceValue) {
-                                    tempGpuPtr->recordGpu(cmd, width, height, temporal,
-                                                          currentDeltaBuf, guideBuf, fullMotionBuf,
-                                                          deltaOutBuf, afWeight, dt, !afContinuous,
-                                                          fence, fenceValue);
-                                };
-                            afGpuReady = true;
-                            temporalWarning_.clear();
-                        }
-                    } else {
-                        lastGpuTemporalValid_ = false;
-                        temporalWarning(
-                            "Anti-flicker needs a valid media frame rate/pixel aspect ratio. "
-                            "Set Frame Rate Override in Motion & Anti-flicker when the host omits it.");
-                    }
-                } else if (!diagActive) {
-                    lastGpuTemporalValid_ = false;
-                    temporalWarning_.clear();
-                }
+                const auto currentTempNr = makeTemporalNrKey(settings);
 
                 resolve_dlss5::NeuralPostOptions postOpts;
                 postOpts.outputView = view;
@@ -501,59 +546,237 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
                 postOpts.flipY = true;
                 postOpts.writeGuide = false;
 
-                renderStage_ = "cuda-gpu-bridge";
-                resolve_dlss5::RuntimeTimings nrTimings;
-                if (cudaBridge_->process(
-                        *runtime_, stream, srcDev, source->getRowBytes(), dstDev,
-                        destination->getRowBytes(), width, height, settings, postOpts, resetHistory,
-                        nullptr, nullptr, &nrTimings,
-                        nvofReq.enabled ? &nvofReq : nullptr,
-                        afGpuReady ? &gpuTemp : nullptr,
-                        cacheKey.valid ? &cacheKey : nullptr)) {
-                    lastCudaTime_ = arguments.time;
-                    lastCudaTimeValid_ = true;
-                    if (afGpuReady) {
-                        lastGpuTemporalTime_ = arguments.time;
-                        lastGpuTemporalUniqueId_ = cacheKey.uniqueId;
-                        lastGpuTemporalWidth_ = width;
-                        lastGpuTemporalHeight_ = height;
-                        lastGpuTemporalSettings_ = temporal;
-                        lastGpuTemporalDetail_ = settings.detail;
-                        lastGpuTemporalEncoding_ = currentTempEnc;
-                        lastGpuTemporalFlowMethod_ = demand.method;
-                        lastGpuTemporalFlowQuality_ = activeFlowQuality;
-                        lastGpuTemporalValid_ = true;
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    const bool attemptSameFrame = (attempt == 0) && sameFrame;
+                    const bool willHitCache =
+                        cacheKey.valid &&
+                        runtime_->canHitGpuPassCache(cacheKey, settings, attemptResetHistory);
+
+                    std::unique_ptr<OFX::Image> refImage;
+                    resolve_dlss5::CudaBridgeNvofRequest nvofReq{};
+                    if (gpuFlowActive && !willHitCache) {
+                        nvofReq.enabled = true;
+                        nvofReq.opticalFlow =
+                            demand.method == resolve_dlss5::FlowMethod::Nvidia ? &flow_ : nullptr;
+                        nvofReq.method = demand.method;
+                        nvofReq.quality = demand.nvidiaQuality;
+                        nvofReq.laminarQuality = demand.laminarQuality;
+                        nvofReq.hasPrevFrame = hasPrevFrame;
+                        nvofReq.time = arguments.time;
+                        nvofReq.frameStep = step;
+                        if (hasPrevFrame && !isLaminarFlow(demand.method) &&
+                            !cudaBridge_->canReusePrevProxy(arguments.time, step, width, height,
+                                                            settings, attemptResetHistory,
+                                                            demand.method, activeFlowQuality)) {
+                            renderStage_ = "fetch-cuda-reference";
+                            refImage.reset(sourceClip_->fetchImage(refTime));
+                            validateImage(refImage.get());
+                            const auto rb = refImage->getBounds();
+                            if (rb.x1 == bounds.x1 && rb.x2 == bounds.x2 && rb.y1 == bounds.y1 &&
+                                rb.y2 == bounds.y2 && refImage->getRowBytes() >= width * 16) {
+                                nvofReq.refPtr =
+                                    reinterpret_cast<CUdeviceptr>(refImage->getPixelData());
+                                nvofReq.refRowBytes = refImage->getRowBytes();
+                            }
+                        }
                     }
-                    ++renderCount_;
-                    const auto end = Clock::now();
-                    if (renderCount_ <= 3 || end - lastTimingLog_ >= std::chrono::seconds(1)) {
-                        lastTimingLog_ = end;
-                        const char* flowTag =
-                            !nvofReq.enabled
-                                ? "off"
-                                : (nvofReq.method == resolve_dlss5::FlowMethod::LaminarDis
-                                       ? "laminar-dis"
-                                       : (nvofReq.method == resolve_dlss5::FlowMethod::LaminarCpmLk
-                                              ? "laminar-cpmlk"
-                                              : "nvof"));
+
+                    resolve_dlss5::GpuTemporalInput gpuTemp{};
+                    bool afGpuReady = false;
+                    if (afActive) {
+                        const double fps = temporalFrameRate();
+                        const double par = source->getPixelAspectRatio();
+                        if (fps > 0 && std::isfinite(par) && par > 0) {
+                            if (!runtime_->deviceForPostprocessing()) runtime_->ensureDevice();
+                            if (auto* dev = runtime_->deviceForPostprocessing()) {
+                                if (!gpuTemporal_ || gpuTemporal_->device() != dev) {
+                                    gpuTemporal_ = std::make_shared<resolve_dlss5::TemporalGpu>(
+                                        dev, runtime_->resourcePool());
+                                    lastGpuTemporalValid_ = false;
+                                }
+                                const bool sameTemporalState =
+                                    lastGpuTemporalValid_ && !attemptResetHistory &&
+                                    lastGpuTemporalWidth_ == width &&
+                                    lastGpuTemporalHeight_ == height &&
+                                    lastGpuTemporalScaleX_ == arguments.renderScale.x &&
+                                    lastGpuTemporalScaleY_ == arguments.renderScale.y &&
+                                    lastGpuTemporalNrSettings_ == currentTempNr &&
+                                    lastGpuTemporalSettings_ == temporal &&
+                                    lastGpuTemporalDetail_ == settings.detail &&
+                                    lastGpuTemporalHdrTransfer_ == settings.hdrTransferStrength &&
+                                    lastGpuTemporalFlowMethod_ == demand.method &&
+                                    lastGpuTemporalFlowQuality_ == activeFlowQuality;
+                                const bool afSameFrameReuse =
+                                    sameTemporalState && attemptSameFrame && willHitCache &&
+                                    std::abs(arguments.time - lastGpuTemporalTime_) < 1e-6 &&
+                                    lastGpuTemporalUniqueId_ == cacheKey.uniqueId;
+                                const double dt =
+                                    lastGpuTemporalValid_
+                                        ? (arguments.time - lastGpuTemporalTime_) / fps
+                                        : 0.0;
+                                const bool afContinuous =
+                                    sameTemporalState && !afSameFrameReuse && dt > 0 &&
+                                    std::abs(arguments.time - lastGpuTemporalTime_ - step) < 1e-6 &&
+                                    (!resolve_dlss5::needsTemporalMotion(temporal.mode) ||
+                                     (hasPrevFrame && std::abs(step - 1.0) < 1e-6));
+                                const float afWeight =
+                                    afContinuous ? static_cast<float>(
+                                                       std::exp(-dt / temporal.responseSeconds))
+                                                 : 0.0f;
+                                auto tempGpuPtr = gpuTemporal_;
+                                gpuTemp.enabled = true;
+                                gpuTemp.isFlowPlus =
+                                    (temporal.mode == resolve_dlss5::AntiFlickerMode::FlowPlus);
+                                gpuTemp.needsMotion =
+                                    resolve_dlss5::needsTemporalMotion(temporal.mode);
+                                gpuTemp.reuseLastDelta = afSameFrameReuse;
+                                gpuTemp.recordCallback =
+                                    [tempGpuPtr, width, height, temporal, afWeight, dt,
+                                     afContinuous](ID3D12GraphicsCommandList* cmd,
+                                                   ID3D12Resource* currentDeltaBuf,
+                                                   ID3D12Resource* guideBuf,
+                                                   ID3D12Resource* fullMotionBuf,
+                                                   ID3D12Resource* deltaOutBuf,
+                                                   ID3D12Fence* fence, std::uint64_t fenceValue) {
+                                        tempGpuPtr->recordGpu(cmd, width, height, temporal,
+                                                              currentDeltaBuf, guideBuf,
+                                                              fullMotionBuf, deltaOutBuf, afWeight,
+                                                              dt, !afContinuous, fence, fenceValue);
+                                    };
+                                gpuTemp.markSubmittedCallback =
+                                    [tempGpuPtr](ID3D12Fence* fence, std::uint64_t fenceValue) {
+                                        tempGpuPtr->markSubmitted(fence, fenceValue);
+                                    };
+                                afGpuReady = true;
+                                clearTemporalWarning_ = true;
+                            }
+                        } else {
+                            gpuTemporal_.reset();
+                            lastGpuTemporalValid_ = false;
+                            pendingTemporalWarning_ =
+                                "Anti-flicker needs a valid media frame rate/pixel aspect ratio. "
+                                "Set Frame Rate Override in Motion & Anti-flicker when the host "
+                                "omits it.";
+                        }
+                    } else {
+                        gpuTemporal_.reset();
+                        lastGpuTemporalValid_ = false;
+                        if (!diagActive) clearTemporalWarning_ = true;
+                    }
+
+                    renderStage_ = "cuda-gpu-bridge";
+                    slot_->gpuResident.store(true, std::memory_order_release);
+                    resolve_dlss5::RuntimeTimings nrTimings;
+                    if (cudaBridge_->process(
+                            *runtime_, stream, srcDev, source->getRowBytes(), dstDev,
+                            destination->getRowBytes(), width, height, settings, postOpts,
+                            attemptResetHistory, nullptr, nullptr, &nrTimings,
+                            nvofReq.enabled ? &nvofReq : nullptr,
+                            afGpuReady ? &gpuTemp : nullptr,
+                            cacheKey.valid ? &cacheKey : nullptr)) {
+                        lastGpuFailureError_.clear();
+                        gpuFailureCooldownUntil_ = {};
+                        lastCudaTime_ = arguments.time;
+                        lastCudaTimeValid_ = true;
+                        if (afGpuReady) {
+                            lastGpuTemporalTime_ = arguments.time;
+                            lastGpuTemporalUniqueId_ = cacheKey.uniqueId;
+                            lastGpuTemporalWidth_ = width;
+                            lastGpuTemporalHeight_ = height;
+                            lastGpuTemporalScaleX_ = arguments.renderScale.x;
+                            lastGpuTemporalScaleY_ = arguments.renderScale.y;
+                            lastGpuTemporalNrSettings_ = currentTempNr;
+                            lastGpuTemporalSettings_ = temporal;
+                            lastGpuTemporalDetail_ = settings.detail;
+                            lastGpuTemporalHdrTransfer_ = settings.hdrTransferStrength;
+                            lastGpuTemporalFlowMethod_ = demand.method;
+                            lastGpuTemporalFlowQuality_ = activeFlowQuality;
+                            lastGpuTemporalValid_ = true;
+                        }
+                        ++renderCount_;
+                        const auto end = Clock::now();
+                        if (renderCount_ <= 3 || end - lastTimingLog_ >= std::chrono::seconds(1)) {
+                            lastTimingLog_ = end;
+                            const char* flowTag =
+                                !nvofReq.enabled
+                                    ? "off"
+                                    : (nvofReq.method == resolve_dlss5::FlowMethod::LaminarDis
+                                           ? "laminar-dis"
+                                           : (nvofReq.method ==
+                                                      resolve_dlss5::FlowMethod::LaminarCpmLk
+                                                  ? "laminar-cpmlk"
+                                                  : "nvof"));
+                            char extra[256]{};
+                            std::snprintf(
+                                extra, sizeof(extra),
+                                ", mp=%d, style=%d, int=%.2f, str=%.2f, mix=%.2f, view=%d, "
+                                "split=%.2f, diag=%d, enc=%d, afMode=%d, stream=0x%llx, uid=%zu",
+                                static_cast<int>(settings.modelPreset), settings.style,
+                                static_cast<double>(settings.intensity),
+                                static_cast<double>(settings.detail.strength), mix, view,
+                                static_cast<double>(splitPos),
+                                static_cast<int>(settings.detail.diagnosticView),
+                                static_cast<int>(settings.inputEncoding),
+                                static_cast<int>(temporal.mode),
+                                static_cast<unsigned long long>(
+                                    reinterpret_cast<std::uintptr_t>(stream)),
+                                cacheKey.uniqueId.size());
+                            resolve_dlss5::writeDiagnosticLog(
+                                "CUDA-D3D12 zero-copy render ms: time=" +
+                                std::to_string(arguments.time) + ", size=" + std::to_string(width) +
+                                "x" + std::to_string(height) + ", scale=" +
+                                std::to_string(settings.inferenceScalePercent) +
+                                "%, flow=" + flowTag +
+                                ", af=" + (afGpuReady ? "gpu" : "off") +
+                                ", cache=" + (nrTimings.passCacheHit ? "hit" : "miss") +
+                                ", total=" + std::to_string(milliseconds(start, end)) +
+                                ", nr-submit=" + std::to_string(nrTimings.submitWaitMs) + extra);
+                        }
+                        return;
+                    }
+
+                    const std::string rtErr = runtime_->lastError();
+                    const std::string brErr = cudaBridge_->lastError();
+                    const std::string err =
+                        !rtErr.empty()
+                            ? rtErr
+                            : (!brErr.empty() ? brErr : "CUDA-D3D12 bridge processing failed");
+                    resolve_dlss5::writeDiagnosticLog(
+                        "CUDA-D3D12 bridge attempt " + std::to_string(attempt) + " failed: " + err);
+
+                    const bool recoverableGpuPressure =
+                        runtime_->isDeviceRemoved() ||
+                        containsAsciiCaseInsensitive(err, "lease") ||
+                        containsAsciiCaseInsensitive(err, "budget") ||
+                        containsAsciiCaseInsensitive(err, "memory") ||
+                        containsAsciiCaseInsensitive(err, "outofmemory");
+                    if (attempt == 0 && recoverableGpuPressure) {
                         resolve_dlss5::writeDiagnosticLog(
-                            "CUDA-D3D12 zero-copy render ms: time=" +
-                            std::to_string(arguments.time) + ", size=" + std::to_string(width) +
-                            "x" + std::to_string(height) + ", scale=" +
-                            std::to_string(settings.inferenceScalePercent) +
-                            "%, flow=" + flowTag +
-                            ", af=" + (afGpuReady ? "gpu" : "off") +
-                            ", cache=" + (nrTimings.passCacheHit ? "hit" : "miss") +
-                            ", total=" + std::to_string(milliseconds(start, end)) +
-                            ", nr-submit=" + std::to_string(nrTimings.submitWaitMs));
+                            "GPU device/memory pressure detected; evicting all idle peers, "
+                            "resetting session, and retrying once");
+                        evictIdlePeers(0);
+                        resetAfterFailure();
+                        historyResetRequested_.store(false, std::memory_order_release);
+                        attemptResetHistory = true;
+                        continue;
                     }
-                    return;
+
+                    lastGpuFailureError_ = err;
+                    lastGpuFailureFrameTime_ = arguments.time;
+                    lastGpuFailureEpoch_ = paramChangeEpoch_.load(std::memory_order_acquire);
+                    gpuFailureCooldownUntil_ = Clock::now() + kGpuFailureCooldown;
+                    lastCudaTimeValid_ = false;
+                    lastGpuTemporalValid_ = false;
+                    throw std::runtime_error(err);
                 }
             }
 
-            // If CUDA is enabled and AMD flow / External MV / partial window / bridge fallback:
-            // stage CUDA <-> CPU cleanly using persistent staging vectors to avoid per-frame
-            // OS page faults.
+            // CUDA enabled with AMD flow / External MV / partial renderWindow:
+            // release CUDA-path temporal GPU first so two TemporalGpu instances never coexist,
+            // then stage CUDA <-> CPU cleanly.
+            gpuTemporal_.reset();
+            lastCudaTimeValid_ = false;
+            lastGpuTemporalValid_ = false;
             renderStage_ = "cuda-stage-in";
             copyOfxImageToHost(*source, bounds, true, stream, stagingSrc_);
             stagingDst_.resize(stagingSrc_.size());
@@ -600,7 +823,9 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
         }
 
         // --- Standard CPU-facing OFX Path (GPU-accelerated inside Feature18Runtime) ---
+        gpuTemporal_.reset();
         lastCudaTimeValid_ = false;
+        lastGpuTemporalValid_ = false;
         std::vector<float> cpuDst;
         bool processed = false;
         if (!passthrough) {
@@ -612,8 +837,11 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
                             cpuDst, start, fetched, false, nullptr);
             processed = true;
         } else {
+            consumePendingInvalidationsLocked();
             antiFlicker_.setGpuDevice(nullptr);
             antiFlicker_.invalidate();
+            if (!stagingSrc_.empty()) std::vector<float>().swap(stagingSrc_);
+            if (!stagingDst_.empty()) std::vector<float>().swap(stagingDst_);
         }
 
         renderStage_ = "write-output";
@@ -644,21 +872,16 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
             return std::chrono::duration<double, std::milli>(end - begin).count();
         };
         if (passthrough) {
+            consumePendingInvalidationsLocked();
             outPixels = sourcePixels;
             antiFlicker_.setGpuDevice(nullptr);
             antiFlicker_.invalidate();
             return;
         }
-        if (resetRequested_) {
-            timeline_.invalidate();
-            runtime_->reset();
-            cudaBridge_->reset();
-            flow_.reset();
-            guidance_.invalidate();
-            sharedMotion_.reset();
-            antiFlicker_.invalidate();
-            resetRequested_ = false;
-        }
+        consumePendingInvalidationsLocked();
+        markActiveAndEvictIdlePeersLocked(kMaxWarmGpuInstances);
+        slot_->gpuResident.store(true, std::memory_order_release);
+        const double seqStep = sequenceFrameStep_.load(std::memory_order_acquire);
 
         resolve_dlss5::CpuFrame current;
         current.width = width;
@@ -730,60 +953,103 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
                     modelReset = reset;
                     std::vector<float> result(frame.pixels.size());
                     sharedMotion_.reset();
+                    bool flowProduced = false;
                     if (frame.flow.external ||
                         (!frame.referencePixels.empty() &&
                          frame.flow.method != resolve_dlss5::FlowMethod::None))
                         sharedMotion_ = guidance_.get(
                             arguments.time, width, height, frame.settings, frame.flow, frame.pixels,
                             frame.referencePixels, frame.motion, [&] {
+                                flowProduced = true;
                                 return frame.flow.external
                                            ? frame.motion
                                            : flow_.estimate(frame.pixels, frame.referencePixels,
                                                             width, height, frame.settings,
                                                             frame.flow);
                             });
-                    const auto& conf = flow_.lastConfidence();
+                    if (flowProduced && !frame.flow.external &&
+                        frame.flow.method == resolve_dlss5::FlowMethod::Nvidia) {
+                        sharedConfidence_ = flow_.lastConfidence();
+                        sharedConfidenceRev_ = guidance_.revision();
+                    } else if (!sharedMotion_ || frame.flow.external ||
+                               frame.flow.method != resolve_dlss5::FlowMethod::Nvidia) {
+                        sharedConfidence_.clear();
+                        sharedConfidenceRev_ = 0;
+                    }
                     const float* confPtr =
                         (sharedMotion_ && !frame.flow.external &&
                          frame.flow.method == resolve_dlss5::FlowMethod::Nvidia &&
-                         conf.size() == static_cast<std::size_t>(width) * height)
-                            ? conf.data()
+                         sharedConfidenceRev_ == guidance_.revision() &&
+                         sharedConfidence_.size() == static_cast<std::size_t>(width) * height)
+                            ? sharedConfidence_.data()
                             : nullptr;
                     if (!runtime_->process(frame.pixels.data(), frame.width * 16, result.data(),
                                            frame.width * 16, frame.width, frame.height, settings,
                                            reset, false,
                                            sharedMotion_ ? sharedMotion_->data() : nullptr,
-                                           &nrTimings, &postOpts, confPtr))
-                        throw std::runtime_error(runtime_->lastError());
+                                           &nrTimings, &postOpts, confPtr)) {
+                        const std::string err = runtime_->lastError();
+                        if (runtime_->isDeviceRemoved() ||
+                            containsAsciiCaseInsensitive(err, "lease") ||
+                            containsAsciiCaseInsensitive(err, "budget") ||
+                            containsAsciiCaseInsensitive(err, "memory") ||
+                            containsAsciiCaseInsensitive(err, "outofmemory")) {
+                            resolve_dlss5::writeDiagnosticLog(
+                                "CPU-path runtime error (" + err +
+                                "); evicting all idle peers and retrying once");
+                            evictIdlePeers(0);
+                            runtime_->reset();
+                            if (!runtime_->process(
+                                    frame.pixels.data(), frame.width * 16, result.data(),
+                                    frame.width * 16, frame.width, frame.height, settings, true,
+                                    false, sharedMotion_ ? sharedMotion_->data() : nullptr,
+                                    &nrTimings, &postOpts, confPtr))
+                                throw std::runtime_error(runtime_->lastError());
+                        } else {
+                            throw std::runtime_error(err);
+                        }
+                    }
                     return result;
                 },
-                [&] { runtime_->reset(); }, [&] { return abort(); },
+                {}, [&] { return abort(); },
                 preview ? resolve_dlss5::TimelineDomain::Interactive
                         : resolve_dlss5::TimelineDomain::Export,
                 current.flow.external || current.flow.method != resolve_dlss5::FlowMethod::None
                     ? 1.0
-                    : (preview ? 1.0 : sequenceFrameStep_));
+                    : (preview ? 1.0 : seqStep));
 
             const bool timelineHit = timeline_.stats().cacheHits != cacheHitsBefore;
-            if (timelineHit && (settings.detail != lastDetailSettings_ ||
+            const bool postChanged =
+                timelineHit && (settings.detail != lastDetailSettings_ ||
                                 settings.hdrTransferStrength != lastHdrTransferStrength_ ||
-                                view != lastOutputView_ || mix != lastOutputMix_ ||
-                                splitPos != lastSplitPosition_)) {
+                                postOpts.outputView != lastOutputView_ ||
+                                postOpts.outputMix != lastOutputMix_ ||
+                                postOpts.splitPosition != lastSplitPosition_);
+            if (postChanged) {
                 // Re-run GPU post-processing only (hits Feature18Runtime's GPU Pass-Suffix Cache, 0 NGX calls!)
+                const float* confPtr =
+                    (sharedMotion_ && !current.flow.external &&
+                     current.flow.method == resolve_dlss5::FlowMethod::Nvidia &&
+                     sharedConfidenceRev_ == guidance_.revision() &&
+                     sharedConfidence_.size() == static_cast<std::size_t>(width) * height)
+                        ? sharedConfidence_.data()
+                        : nullptr;
                 outPixels.resize(sourcePixels.size());
                 if (!runtime_->process(sourcePixels.data(), width * 16, outPixels.data(),
                                        width * 16, width, height, settings, false, false,
                                        sharedMotion_ ? sharedMotion_->data() : nullptr, &nrTimings,
-                                       &postOpts, nullptr))
+                                       &postOpts, confPtr))
                     throw std::runtime_error(runtime_->lastError());
             } else {
                 outPixels = *evaluated;
             }
-            lastDetailSettings_ = settings.detail;
-            lastHdrTransferStrength_ = settings.hdrTransferStrength;
-            lastOutputView_ = view;
-            lastOutputMix_ = mix;
-            lastSplitPosition_ = splitPos;
+            if (!timelineHit || postChanged) {
+                lastDetailSettings_ = settings.detail;
+                lastHdrTransferStrength_ = settings.hdrTransferStrength;
+                lastOutputView_ = postOpts.outputView;
+                lastOutputMix_ = postOpts.outputMix;
+                lastSplitPosition_ = postOpts.splitPosition;
+            }
         }
 
         const auto temporalStart = Clock::now();
@@ -792,6 +1058,8 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
             if (resolve_dlss5::needsTemporalMotion(temporal.mode) && !current.flow.external &&
                 current.flow.method == resolve_dlss5::FlowMethod::None) {
                 sharedMotion_.reset();
+                sharedConfidence_.clear();
+                sharedConfidenceRev_ = 0;
                 if (!temporalReference.empty())
                     sharedMotion_ = guidance_.get(
                         arguments.time, width, height, current.settings, demand, current.pixels,
@@ -803,7 +1071,7 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
             resolve_dlss5::TemporalFrameContext context;
             context.time = arguments.time;
             context.fps = temporalFrameRate();
-            context.frameStep = preview ? 1 : sequenceFrameStep_;
+            context.frameStep = preview ? 1.0 : seqStep;
             context.width = width;
             context.height = height;
             context.originX = bounds.x1;
@@ -825,28 +1093,29 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
                                    ? demand
                                    : resolve_dlss5::FlowSettings{};
             if (context.fps > 0 && std::isfinite(context.pixelAspect) && context.pixelAspect > 0) {
-                antiFlicker_.setGpuDevice(runtime_->deviceForPostprocessing());
+                antiFlicker_.setGpuDevice(runtime_->deviceForPostprocessing(),
+                                          runtime_->resourcePool());
                 antiFlicker_.process(context, settings, temporal, sourcePixels, outPixels,
                                      sharedMotion_ ? std::span<const float>(*sharedMotion_)
                                                    : std::span<const float>{});
-                temporalWarning_.clear();
+                clearTemporalWarning_ = true;
             } else {
                 antiFlicker_.setGpuDevice(nullptr);
                 antiFlicker_.invalidate();
-                temporalWarning(
+                pendingTemporalWarning_ =
                     "Anti-flicker needs a valid media frame rate/pixel aspect ratio. "
-                    "Set Frame Rate Override in Motion & Anti-flicker when the host omits it.");
+                    "Set Frame Rate Override in Motion & Anti-flicker when the host omits it.";
             }
             applyOutputViewCpu(sourcePixels.data(), width * 16, outPixels.data(), width * 16, width,
                                height, mix, view, splitPos);
         } else {
             // Diagnostic view or Anti-flicker off: bypass history cleanly
+            antiFlicker_.setGpuDevice(nullptr);
+            antiFlicker_.invalidate();
             if (!diagActive) {
-                antiFlicker_.setGpuDevice(nullptr);
-                antiFlicker_.invalidate();
                 lastTemporalFps_ = 0;
                 frameRateSource_ = "unused";
-                temporalWarning_.clear();
+                clearTemporalWarning_ = true;
             }
         }
 
@@ -876,11 +1145,31 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
         outputView_->getValueAtTime(arguments.time, view);
         int diag = 0;
         diagnosticView_->getValueAtTime(arguments.time, diag);
-        if (!enabled_->getValueAtTime(arguments.time) ||
-            view == static_cast<int>(OutputView::Original) ||
-            (diag == 0 && view == static_cast<int>(OutputView::Processed) &&
-             (outputMix_->getValueAtTime(arguments.time) == 0.0 ||
-              residualStrength_->getValueAtTime(arguments.time) == 0.0))) {
+        const bool isEnabled = enabled_->getValueAtTime(arguments.time);
+        const double mix = std::clamp(outputMix_->getValueAtTime(arguments.time), 0.0, 1.0);
+        const double strength = std::max(0.0, residualStrength_->getValueAtTime(arguments.time));
+        const int reason =
+            !isEnabled
+                ? 1
+                : (view == static_cast<int>(OutputView::Original)
+                       ? 2
+                       : ((diag == 0 && view == static_cast<int>(OutputView::Processed) &&
+                           mix <= 0.0)
+                              ? 3
+                              : ((diag == 0 && view == static_cast<int>(OutputView::Processed) &&
+                                  strength <= 0.0)
+                                     ? 4
+                                     : 0)));
+        const int prev = lastIdentityReason_.exchange(reason, std::memory_order_acq_rel);
+        if (prev != reason) {
+            static constexpr const char* kIdentityLabels[] = {"active", "enabled=0",
+                                                              "view=Original", "mix=0",
+                                                              "strength=0"};
+            resolve_dlss5::writeDiagnosticLog(
+                std::string("isIdentity state -> ") + kIdentityLabels[reason] +
+                " (time=" + std::to_string(arguments.time) + ")");
+        }
+        if (reason != 0) {
             identityClip = sourceClip_;
             identityTime = arguments.time;
             return true;
@@ -891,9 +1180,11 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
     void getFramesNeeded(const OFX::FramesNeededArguments& arguments,
                          OFX::FramesNeededSetter& setter) override {
         const auto flow = demandedFlowAt(arguments.time);
-        const auto ref = flow.external || flow.method == resolve_dlss5::FlowMethod::None
-                             ? arguments.time
-                             : referenceTime(arguments.time);
+        const bool laminarZeroCopy = isLaminarFlow(flow.method) && cudaBridge_->isActive();
+        const auto ref =
+            (flow.external || flow.method == resolve_dlss5::FlowMethod::None || laminarZeroCopy)
+                ? arguments.time
+                : referenceTime(arguments.time);
         setter.setFramesNeeded(*sourceClip_, {ref, arguments.time});
         if (flow.external && motionClip_->isConnected())
             setter.setFramesNeeded(*motionClip_, {arguments.time, arguments.time});
@@ -903,9 +1194,83 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
         if (name == kParamRuntimeStatus || name == kParamExternalWarning ||
             name == kParamLegacyMotionStatus)
             return;
-        std::scoped_lock lock(stateMutex_);
+        if (applyingPreset_.load(std::memory_order_acquire))
+            return;
+
+        if (name == kParamApplyMagpie072Preset) {
+            if (args.reason != OFX::eChangeUserEdit) {
+                resolve_dlss5::writeDiagnosticLog(
+                    "Preset button ignored (non-UserEdit reason=" +
+                    std::to_string(static_cast<int>(args.reason)) + ")");
+                return;
+            }
+            {
+                const ScopedAtomicFlag presetGuard(applyingPreset_);
+                const ScopedEditBlock editBlock(this, "Apply Magpie 0.7.2 Preset");
+                auto setChoiceIfChanged = [](OFX::ChoiceParam* p, int target) {
+                    int cur = 0;
+                    p->getValue(cur);
+                    if (cur != target) p->setValue(target);
+                };
+                auto setBoolIfChanged = [](OFX::BooleanParam* p, bool target) {
+                    if (p->getValue() != target) p->setValue(target);
+                };
+                auto setDoubleIfChanged = [](OFX::DoubleParam* p, double target) {
+                    if (std::abs(p->getValue() - target) > 1e-9) p->setValue(target);
+                };
+                setChoiceIfChanged(modelPreset_, 2);
+                setBoolIfChanged(autoMask_, true);
+                setBoolIfChanged(uiCorrection_, true);
+                setDoubleIfChanged(skinStructure_, 0.25);
+                setDoubleIfChanged(fetchDoubleParam(kParamLowFrequency), 1.25);
+                setDoubleIfChanged(fetchDoubleParam(kParamChromaProtection), 0.5);
+                setDoubleIfChanged(fetchDoubleParam(kParamDarkProtection), 0.75);
+                setDoubleIfChanged(fetchDoubleParam(kParamHighlightProtection), 1.0);
+                setDoubleIfChanged(fetchDoubleParam(kParamCompression), 0.1);
+                setChoiceIfChanged(fetchChoiceParam(kParamFlowMethod), 3);
+                setChoiceIfChanged(fetchChoiceParam(kParamLaminarQuality), 1);
+                setChoiceIfChanged(fetchChoiceParam(kParamAfMode), 2);
+            }
+            refreshParameterVisibility(true, args.time);
+            historyResetRequested_.store(true, std::memory_order_release);
+            temporalInvalidateRequested_.store(true, std::memory_order_release);
+            clearFailureCooldown();
+            clearErrorStatusOverride();
+            resolve_dlss5::writeDiagnosticLog(
+                "Applied Magpie 0.7.2 Preset (time=" + std::to_string(args.time) + ")");
+            updateRuntimeStatusLabel();
+            return;
+        }
+
+        if (name == kParamReset) {
+            if (args.reason != OFX::eChangeUserEdit) return;
+            historyResetRequested_.store(true, std::memory_order_release);
+            temporalInvalidateRequested_.store(true, std::memory_order_release);
+            clearFailureCooldown();
+            clearErrorStatusOverride();
+            resolve_dlss5::writeDiagnosticLog(
+                "Reset History clicked (time=" + std::to_string(args.time) + ")");
+            updateRuntimeStatusLabel();
+            return;
+        }
+
+        // Keyframed timeline scrubs must not trigger UI visibility rebuilds, resets, or locks.
+        if (args.reason == OFX::eChangeTime) {
+            return;
+        }
+
+        if (name == kParamEnabled || name == kParamModelPreset || name == kParamStyle ||
+            name == kParamColorSpace || name == kParamFlowMethod || name == kParamLaminarQuality ||
+            name == kParamAfMode || name == kParamOutputView || name == kParamDiagnosticView ||
+            name == kParamPassCount || name == kParamInferenceScale) {
+            resolve_dlss5::writeDiagnosticLog(
+                "Param changed: " + name + " (reason=" +
+                std::to_string(static_cast<int>(args.reason)) +
+                ", time=" + std::to_string(args.time) + ")");
+        }
 
         // Clear legacy hidden encoding once user explicitly chooses nrColorSpace
+        // (outside any render lock to avoid re-entrant deadlock).
         if (name == kParamColorSpace) {
             try {
                 int legacy = 0;
@@ -922,35 +1287,6 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
             refreshParameterVisibility(true, args.time);
         }
 
-        if (name == kParamApplyMagpie072Preset) {
-            modelPreset_->setValue(2);
-            autoMask_->setValue(true);
-            uiCorrection_->setValue(true);
-            skinStructure_->setValue(0.25);
-            fetchDoubleParam(kParamLowFrequency)->setValue(1.25);
-            fetchDoubleParam(kParamChromaProtection)->setValue(0.5);
-            fetchDoubleParam(kParamDarkProtection)->setValue(0.75);
-            fetchDoubleParam(kParamHighlightProtection)->setValue(1.0);
-            fetchDoubleParam(kParamCompression)->setValue(0.1);
-            fetchChoiceParam(kParamFlowMethod)->setValue(3);
-            fetchChoiceParam(kParamLaminarQuality)->setValue(2);
-            fetchChoiceParam(kParamAfMode)->setValue(2);
-            refreshParameterVisibility(true, args.time);
-            resetRequested_ = true;
-            antiFlicker_.invalidate();
-            lastGpuTemporalValid_ = false;
-            updateRuntimeStatusLabel();
-            return;
-        }
-
-        if (name == kParamReset) {
-            resetRequested_ = true;
-            antiFlicker_.invalidate();
-            lastGpuTemporalValid_ = false;
-            updateRuntimeStatusLabel();
-            return;
-        }
-
         // Ignore legacy secret params
         if (name == kParamLegacyAdvanced || name == kParamLegacyGuidanceFlag ||
             name == "nrHistoryStartMode" || name == "nrHistoryStartFrame" ||
@@ -959,7 +1295,9 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
             return;
         }
 
-        const auto flow = demandedFlowAt(args.time);
+        clearFailureCooldown();
+
+        const auto flow = demandedFlowAt(args.time, true, false);
         const auto nrFlow = flowAt(args.time);
         if (name == kParamAfFlow &&
             (nrFlow.external || nrFlow.method != resolve_dlss5::FlowMethod::None ||
@@ -979,8 +1317,7 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
             (nrFlow.method == resolve_dlss5::FlowMethod::None &&
              (name == kParamAmdQuality || name == kParamNvidiaQuality ||
               name == kParamLaminarQuality))) {
-            antiFlicker_.invalidate();
-            lastGpuTemporalValid_ = false;
+            temporalInvalidateRequested_.store(true, std::memory_order_release);
             return;
         }
 
@@ -993,44 +1330,58 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
             name == kParamChromaProtection || name == kParamDarkProtection ||
             name == kParamHighlightProtection || name == kParamCompression ||
             name == kParamLowFrequency || name == kParamHighFrequency;
+        bool requestHistoryReset = false;
+        bool invalidateTimelineOnly = false;
         if (!outputOnly) {
             int count = 0;
-            fetchChoiceParam(kParamPassCount)->getValue(count);
-            if ((count < 1 && name.starts_with("nrPass2")) ||
-                (count < 2 && name.starts_with("nrPass3")))
+            fetchChoiceParam(kParamPassCount)->getValueAtTime(args.time, count);
+            const bool isPass2 = name.starts_with("nrPass2");
+            const bool isPass3 = name.starts_with("nrPass3");
+            if ((count < 1 && isPass2) || (count < 2 && isPass3))
                 return;
-            resetRequested_ = true;
+            if (isPass2 || isPass3) {
+                // Keep Pass 1 (and Pass 2 for Pass 3 edits) cached via computeGpuStartPassIndex
+                // on paused frames instead of forcing a full history reset.
+                invalidateTimelineOnly = true;
+            } else {
+                requestHistoryReset = true;
+            }
         }
-        if (name != kParamOutputMix && name != kParamOutputView && name != kParamSplitPosition) {
-            antiFlicker_.invalidate();
-            lastGpuTemporalValid_ = false;
+        bool invalidateTemporal =
+            (name != kParamOutputMix && name != kParamOutputView && name != kParamSplitPosition) ||
+            (name == kParamOutputMix && outputMix_->getValueAtTime(args.time) <= 0.0);
+        if (name == kParamOutputView) {
+            int view = 0;
+            outputView_->getValueAtTime(args.time, view);
+            if (view == static_cast<int>(OutputView::Original)) {
+                invalidateTemporal = true;
+            }
         }
-        if (name == kParamOutputMix && outputMix_->getValueAtTime(args.time) == 0.0) {
-            antiFlicker_.invalidate();
-            lastGpuTemporalValid_ = false;
+        if (requestHistoryReset) historyResetRequested_.store(true, std::memory_order_release);
+        if (invalidateTimelineOnly) timelineInvalidateRequested_.store(true, std::memory_order_release);
+        if (invalidateTemporal) temporalInvalidateRequested_.store(true, std::memory_order_release);
+        if (!outputOnly) {
+            updateRuntimeStatusLabel();
         }
-        updateRuntimeStatusLabel();
     }
 
     void changedClip(const OFX::InstanceChangedArgs&, const std::string&) override {
-        std::scoped_lock lock(stateMutex_);
-        resetRequested_ = true;
+        historyResetRequested_.store(true, std::memory_order_release);
+        temporalInvalidateRequested_.store(true, std::memory_order_release);
+        clearFailureCooldown();
         refreshExternalMotionWarning();
     }
 
     void beginSequenceRender(const OFX::BeginSequenceRenderArguments& args) override {
-        std::scoped_lock lock(stateMutex_);
-        sequenceFrameStep_ =
-            std::isfinite(args.frameStep) && args.frameStep > 0 ? args.frameStep : 1;
-        sequenceInteractive_ = args.isInteractive || args.interactiveRenderStatus;
-        if (!sequenceInteractive_ && args.frameRange.max > args.frameRange.min) {
-            timeline_.invalidate();
-            flow_.reset();
-            guidance_.invalidate();
-            sharedMotion_.reset();
-            antiFlicker_.invalidate();
-            lastCudaTimeValid_ = false;
-            lastGpuTemporalValid_ = false;
+        const double step =
+            std::isfinite(args.frameStep) && args.frameStep > 0 ? args.frameStep : 1.0;
+        sequenceFrameStep_.store(step, std::memory_order_release);
+        const bool interactive = args.isInteractive || args.interactiveRenderStatus;
+        sequenceInteractive_.store(interactive, std::memory_order_release);
+        clearFailureCooldown();
+        if (!interactive && args.frameRange.max > args.frameRange.min) {
+            historyResetRequested_.store(true, std::memory_order_release);
+            temporalInvalidateRequested_.store(true, std::memory_order_release);
         }
         resolve_dlss5::writeDiagnosticLog(
             "Sequence begin: frameStep=" + std::to_string(args.frameStep) + ", range=" +
@@ -1039,6 +1390,19 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
     }
 
     void endSequenceRender(const OFX::EndSequenceRenderArguments&) override {
+        if (!sequenceInteractive_.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lock(slot_->renderMutex, std::try_to_lock);
+            if (lock.owns_lock()) {
+                timeline_.invalidate();
+                guidance_.invalidate();
+                sharedMotion_.reset();
+                std::vector<float>().swap(sharedConfidence_);
+                sharedConfidenceRev_ = 0;
+                antiFlicker_.invalidate();
+                std::vector<float>().swap(stagingSrc_);
+                std::vector<float>().swap(stagingDst_);
+            }
+        }
         resolve_dlss5::writeDiagnosticLog("Sequence end");
     }
 
@@ -1048,6 +1412,159 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
     OFX::DoubleParam* splitPositionParam() const noexcept { return splitPosition_; }
 
    private:
+    struct InstanceSlot {
+        std::mutex renderMutex;
+        ResolveDlss5Plugin* owner = nullptr;
+        std::atomic<std::uint64_t> lastRenderTick{0};
+        std::atomic<bool> gpuResident{false};
+        explicit InstanceSlot(ResolveDlss5Plugin* self) noexcept : owner(self) {}
+    };
+
+    static std::mutex& registryMutex() noexcept {
+        static std::mutex m;
+        return m;
+    }
+
+    static std::vector<std::shared_ptr<InstanceSlot>>& instanceRegistry() noexcept {
+        static std::vector<std::shared_ptr<InstanceSlot>> instances;
+        return instances;
+    }
+
+    static std::atomic<std::uint64_t>& globalRenderClock() noexcept {
+        static std::atomic<std::uint64_t> clock{0};
+        return clock;
+    }
+
+    static void registerInstance(const std::shared_ptr<InstanceSlot>& slot) noexcept {
+        try {
+            std::scoped_lock lock(registryMutex());
+            instanceRegistry().push_back(slot);
+        } catch (...) {
+        }
+    }
+
+    static void unregisterInstance(const std::shared_ptr<InstanceSlot>& slot) noexcept {
+        try {
+            std::scoped_lock lock(registryMutex());
+            auto& list = instanceRegistry();
+            list.erase(std::remove(list.begin(), list.end(), slot), list.end());
+        } catch (...) {
+        }
+    }
+
+    void releaseIdleGpuStateLocked() noexcept {
+        try {
+            gpuTemporal_.reset();
+            cudaBridge_->reset();
+            runtime_->releaseIdleResources();
+            antiFlicker_.setGpuDevice(nullptr);
+            antiFlicker_.invalidate();
+            timeline_.invalidate();
+            guidance_.invalidate();
+            sharedMotion_.reset();
+            std::vector<float>().swap(sharedConfidence_);
+            sharedConfidenceRev_ = 0;
+            flow_.reset();
+            std::vector<float>().swap(stagingSrc_);
+            std::vector<float>().swap(stagingDst_);
+            lastCudaTimeValid_ = false;
+            lastGpuTemporalValid_ = false;
+            slot_->gpuResident.store(false, std::memory_order_release);
+        } catch (...) {
+            slot_->gpuResident.store(false, std::memory_order_release);
+        }
+    }
+
+    // Evicts oldest idle GPU-resident peers so at most maxToKeep total warm GPU instances
+    // (including this instance) remain resident. Passing maxToKeep == 0 evicts ALL idle peers.
+    // Copies candidate shared_ptr<InstanceSlot> handles under registryMutex_ and releases
+    // registryMutex_ immediately before attempting non-blocking try_to_lock on each peer's
+    // renderMutex, avoiding UI-thread blocks on create/destroy and eliminating UAF/deadlock risk.
+    void evictIdlePeers(std::size_t maxToKeep) noexcept {
+        try {
+            const std::size_t maxPeersToKeep = maxToKeep > 0 ? maxToKeep - 1 : 0;
+            struct Candidate {
+                std::shared_ptr<InstanceSlot> slot;
+                std::uint64_t tick = 0;
+            };
+            std::vector<Candidate> peers;
+            {
+                std::scoped_lock regLock(registryMutex());
+                for (const auto& peerSlot : instanceRegistry()) {
+                    if (!peerSlot || peerSlot == slot_) continue;
+                    if (peerSlot->gpuResident.load(std::memory_order_acquire)) {
+                        peers.push_back(
+                            {peerSlot, peerSlot->lastRenderTick.load(std::memory_order_acquire)});
+                    }
+                }
+            }
+            const std::size_t residentPeersBefore = peers.size();
+            if (residentPeersBefore <= maxPeersToKeep) return;
+            std::sort(peers.begin(), peers.end(),
+                      [](const Candidate& a, const Candidate& b) noexcept {
+                          return a.tick < b.tick;
+                      });
+            const std::size_t toEvict = residentPeersBefore - maxPeersToKeep;
+            std::size_t evicted = 0;
+            for (std::size_t i = 0; i < toEvict; ++i) {
+                auto& peerSlot = peers[i].slot;
+                std::unique_lock<std::mutex> peerLock(peerSlot->renderMutex, std::try_to_lock);
+                if (peerLock.owns_lock() && peerSlot->owner &&
+                    peerSlot->gpuResident.load(std::memory_order_acquire)) {
+                    peerSlot->owner->releaseIdleGpuStateLocked();
+                    ++evicted;
+                }
+            }
+            if (evicted > 0) {
+                const std::size_t keptPeers = residentPeersBefore - evicted;
+                resolve_dlss5::writeDiagnosticLog(
+                    "Evicted idle OFX instance GPU resources (evicted=" +
+                    std::to_string(evicted) +
+                    ", resident=" + std::to_string(residentPeersBefore + 1) +
+                    ", kept=" + std::to_string(keptPeers + 1) + ")");
+            }
+        } catch (...) {
+        }
+    }
+
+    void markActiveAndEvictIdlePeersLocked(std::size_t maxToKeep) noexcept {
+        slot_->lastRenderTick.store(
+            globalRenderClock().fetch_add(1, std::memory_order_relaxed) + 1,
+            std::memory_order_release);
+        evictIdlePeers(maxToKeep);
+    }
+
+    bool consumePendingInvalidationsLocked() {
+        const bool fullReset = historyResetRequested_.exchange(false, std::memory_order_acq_rel);
+        const bool tlInv = timelineInvalidateRequested_.exchange(false, std::memory_order_acq_rel);
+        const bool tempInv =
+            temporalInvalidateRequested_.exchange(false, std::memory_order_acq_rel);
+        if (fullReset) {
+            timeline_.invalidate();
+            flow_.reset();
+            guidance_.invalidate();
+            sharedMotion_.reset();
+            std::vector<float>().swap(sharedConfidence_);
+            sharedConfidenceRev_ = 0;
+            antiFlicker_.invalidate();
+            lastCudaTimeValid_ = false;
+            lastGpuTemporalValid_ = false;
+            return true;
+        }
+        if (tlInv) {
+            timeline_.invalidate();
+        }
+        if (tempInv) {
+            antiFlicker_.invalidate();
+            lastGpuTemporalValid_ = false;
+        }
+        return false;
+    }
+
+    void clearFailureCooldown() noexcept {
+        paramChangeEpoch_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
     void detectResolvePage() noexcept {
         try {
             const std::string page =
@@ -1061,9 +1578,45 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
         }
     }
 
+    void setErrorStatusOverride(const std::string& errorMsg) noexcept {
+        try {
+            std::string formatted = "Error · " + errorMsg;
+            if (formatted.size() > 110) {
+                formatted.resize(107);
+                formatted += "...";
+            }
+            std::scoped_lock lock(statusMutex_);
+            lastErrorStatus_ = std::move(formatted);
+        } catch (...) {
+        }
+    }
+
+    void clearErrorStatusOverride() noexcept {
+        std::scoped_lock lock(statusMutex_);
+        lastErrorStatus_.clear();
+    }
+
     void updateRuntimeStatusLabel() noexcept {
         try {
-            runtimeStatus_->setValue(runtime_->runtimeStatus(cudaBridge_->isActive()));
+            std::string status;
+            {
+                std::scoped_lock lock(statusMutex_);
+                status = lastErrorStatus_;
+            }
+            if (status.empty()) {
+                status = runtime_->runtimeStatus(cudaBridge_->isActive());
+            }
+            {
+                std::scoped_lock lock(statusMutex_);
+                if (status == lastWrittenStatus_) return;
+            }
+            std::string current;
+            runtimeStatus_->getValue(current);
+            if (current != status) {
+                runtimeStatus_->setValue(status);
+            }
+            std::scoped_lock lock(statusMutex_);
+            lastWrittenStatus_ = std::move(status);
         } catch (...) {
         }
     }
@@ -1075,14 +1628,21 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
             antiFlicker_.invalidate();
             guidance_.invalidate();
             sharedMotion_.reset();
+            std::vector<float>().swap(sharedConfidence_);
+            sharedConfidenceRev_ = 0;
             flow_.reset();
-            cudaBridge_->reset();
             gpuTemporal_.reset();
+            cudaBridge_->reset();
+            runtime_->reset();
+            std::vector<float>().swap(stagingSrc_);
+            std::vector<float>().swap(stagingDst_);
             lastCudaTimeValid_ = false;
             lastGpuTemporalValid_ = false;
-            resetRequested_ = true;
+            slot_->gpuResident.store(false, std::memory_order_release);
+            historyResetRequested_.store(true, std::memory_order_release);
         } catch (...) {
-            resetRequested_ = true;
+            slot_->gpuResident.store(false, std::memory_order_release);
+            historyResetRequested_.store(true, std::memory_order_release);
         }
     }
 
@@ -1091,6 +1651,7 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
             const auto* host = OFX::getImageEffectHostDescription();
             if (error && host && host->supportsMessageSuiteV2) {
                 setPersistentMessage(OFX::Message::eMessageError, "ResolveDlss5Runtime", text);
+                std::scoped_lock lock(messageMutex_);
                 runtimeErrorVisible_ = true;
             } else {
                 sendMessage(OFX::Message::eMessageLog, "ResolveDlss5Runtime", text);
@@ -1100,31 +1661,44 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
     }
 
     void clearRuntimeMessage() noexcept {
-        if (runtimeErrorVisible_) {
+        bool clearPersistent = false;
+        {
+            std::scoped_lock lock(messageMutex_);
+            clearPersistent = runtimeErrorVisible_;
+            runtimeErrorVisible_ = false;
+            runtimeError_.clear();
+        }
+        if (clearPersistent) {
             try {
                 const auto* host = OFX::getImageEffectHostDescription();
                 if (host && host->supportsMessageSuiteV2) clearPersistentMessage();
             } catch (...) {
             }
-            runtimeErrorVisible_ = false;
         }
-        runtimeError_.clear();
     }
 
     void reportRuntimeError(const OFX::RenderArguments& args, bool preview, int status,
-                            const char* error) noexcept {
+                            const std::string& stage, const std::string& error) noexcept {
         try {
-            const std::string cause = std::string(renderStage_) + ": " + error;
-            const bool changed = cause != runtimeError_;
-            const auto now = std::chrono::steady_clock::now();
-            if (changed || now - lastErrorLog_ >= std::chrono::seconds(1)) {
-                lastErrorLog_ = now;
+            const std::string cause = stage + ": " + error;
+            bool changed = false;
+            bool shouldLog = false;
+            {
+                std::scoped_lock lock(messageMutex_);
+                changed = (cause != runtimeError_);
+                const auto now = std::chrono::steady_clock::now();
+                if (changed || now - lastErrorLog_ >= std::chrono::seconds(1)) {
+                    lastErrorLog_ = now;
+                    shouldLog = true;
+                }
+                runtimeError_ = cause;
+            }
+            if (shouldLog) {
                 resolve_dlss5::writeDiagnosticLog(
                     "Render failed: " + cause + ", status=" + std::to_string(status) +
                     ", time=" + std::to_string(args.time) + ", preview=" + std::to_string(preview) +
                     ", CUDA=" + std::to_string(args.isEnabledCudaRender));
             }
-            runtimeError_ = cause;
             if (changed) notifyWithoutThrow(cause, true);
         } catch (...) {
         }
@@ -1139,42 +1713,66 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
             validateImage(source.get());
             validateImage(output.get());
             const auto w = args.renderWindow;
-            if (w.x2 < w.x1 || w.y2 < w.y1) return false;
+            const auto sb = source->getBounds();
+            const auto db = output->getBounds();
+            if (w.x2 < w.x1 || w.y2 < w.y1 ||
+                w.x1 < sb.x1 || w.x2 > sb.x2 || w.y1 < sb.y1 || w.y2 > sb.y2 ||
+                w.x1 < db.x1 || w.x2 > db.x2 || w.y1 < db.y1 || w.y2 > db.y2)
+                return false;
             if (w.x1 == w.x2 || w.y1 == w.y2) return true;
+            const std::size_t widthBytes = static_cast<std::size_t>(w.x2 - w.x1) * 16ULL;
             if (args.isEnabledCudaRender) {
-                const auto sb = source->getBounds();
-                const auto db = output->getBounds();
-                if (source->getRowBytes() < 0 || output->getRowBytes() < 0) return false;
+                const int srcRowBytes = source->getRowBytes();
+                const int dstRowBytes = output->getRowBytes();
+                if (srcRowBytes < 0 || dstRowBytes < 0 ||
+                    static_cast<std::size_t>(srcRowBytes) < widthBytes ||
+                    static_cast<std::size_t>(dstRowBytes) < widthBytes ||
+                    !source->getPixelData() || !output->getPixelData())
+                    return false;
                 CUDA_MEMCPY2D copy{};
                 copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
                 copy.srcDevice = reinterpret_cast<CUdeviceptr>(source->getPixelData());
                 copy.srcXInBytes = static_cast<std::size_t>(w.x1 - sb.x1) * 16ULL;
                 copy.srcY = static_cast<std::size_t>(w.y1 - sb.y1);
-                copy.srcPitch = static_cast<std::size_t>(source->getRowBytes());
+                copy.srcPitch = static_cast<std::size_t>(srcRowBytes);
                 copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
                 copy.dstDevice = reinterpret_cast<CUdeviceptr>(output->getPixelData());
                 copy.dstXInBytes = static_cast<std::size_t>(w.x1 - db.x1) * 16ULL;
                 copy.dstY = static_cast<std::size_t>(w.y1 - db.y1);
-                copy.dstPitch = static_cast<std::size_t>(output->getRowBytes());
-                copy.WidthInBytes = static_cast<std::size_t>(w.x2 - w.x1) * 16ULL;
+                copy.dstPitch = static_cast<std::size_t>(dstRowBytes);
+                copy.WidthInBytes = widthBytes;
                 copy.Height = static_cast<std::size_t>(w.y2 - w.y1);
                 const CUstream stream = static_cast<CUstream>(args.pCudaStream);
                 return cuMemcpy2DAsync(&copy, stream) == CUDA_SUCCESS;
             }
-            for (int y = w.y1; y < w.y2; ++y)
-                std::memcpy(output->getPixelAddress(w.x1, y), source->getPixelAddress(w.x1, y),
-                            static_cast<size_t>(w.x2 - w.x1) * 16);
+            for (int y = w.y1; y < w.y2; ++y) {
+                const void* srcRow = source->getPixelAddress(w.x1, y);
+                void* dstRow = output->getPixelAddress(w.x1, y);
+                if (!srcRow || !dstRow) return false;
+                std::memcpy(dstRow, srcRow, widthBytes);
+            }
             return true;
         } catch (...) {
             return false;
         }
     }
 
-    void temporalWarning(const std::string& warning) {
-        if (warning == temporalWarning_) return;
-        temporalWarning_ = warning;
-        resolve_dlss5::writeDiagnosticLog("Temporal warning: " + warning);
-        notifyWithoutThrow(warning, false);
+    void emitTemporalWarning(const std::string& warning) noexcept {
+        try {
+            {
+                std::scoped_lock lock(messageMutex_);
+                if (warning == temporalWarning_) return;
+                temporalWarning_ = warning;
+            }
+            resolve_dlss5::writeDiagnosticLog("Temporal warning: " + warning);
+            notifyWithoutThrow(warning, false);
+        } catch (...) {
+        }
+    }
+
+    void clearTemporalWarningState() noexcept {
+        std::scoped_lock lock(messageMutex_);
+        temporalWarning_.clear();
     }
 
     double temporalFrameRate() {
@@ -1214,7 +1812,11 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
             auto* warnParam = fetchStringParam(kParamExternalWarning);
             warnParam->setIsSecret(!showWarning);
             if (showWarning) {
-                warnParam->setValue("Connect MotionVectors input in Fusion");
+                std::string current;
+                warnParam->getValue(current);
+                if (current != "Connect MotionVectors input in Fusion") {
+                    warnParam->setValue("Connect MotionVectors input in Fusion");
+                }
             }
         } catch (...) {
         }
@@ -1241,8 +1843,8 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
 
     resolve_dlss5::FlowSettings flowAt(double time, bool atTime = true) const {
         resolve_dlss5::FlowSettings s;
-        auto getChoice = [&](const char* id) {
-            int v = 0;
+        auto getChoice = [&](const char* id, int fallback = 0) {
+            int v = fallback;
             auto* p = fetchChoiceParam(id);
             if (atTime)
                 p->getValueAtTime(time, v);
@@ -1261,7 +1863,7 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
         s.method = static_cast<resolve_dlss5::FlowMethod>(getChoice(kParamFlowMethod));
         s.amdQuality = getChoice(kParamAmdQuality);
         s.nvidiaQuality = getChoice(kParamNvidiaQuality) + 1;
-        s.laminarQuality = std::clamp(getChoice(kParamLaminarQuality), 0, 2);
+        s.laminarQuality = std::clamp(getChoice(kParamLaminarQuality, 1), 0, 2);
         s.external = isFusionContext() && getBool(kParamExternalMotion);
         s.xChannel = getChoice(kParamExternalX);
         s.yChannel = getChoice(kParamExternalY);
@@ -1272,7 +1874,17 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
         return s;
     }
 
-    resolve_dlss5::FlowSettings demandedFlowAt(double time, bool atTime = true) const {
+    resolve_dlss5::FlowSettings demandedFlowAt(double time, bool atTime = true,
+                                               bool respectDiagnostic = true) const {
+        bool diagActive = false;
+        if (respectDiagnostic) {
+            int diag = 0;
+            if (atTime)
+                diagnosticView_->getValueAtTime(time, diag);
+            else
+                diagnosticView_->getValue(diag);
+            diagActive = (diag != 0);
+        }
         const auto s = antiFlickerAt(time, atTime);
         int fallback = 2;
         auto* p = fetchChoiceParam(kParamAfFlow);
@@ -1297,8 +1909,8 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
                 break;
         }
         return resolve_dlss5::guidanceDemand(
-            flowAt(time, atTime), resolve_dlss5::needsTemporalMotion(s.mode) && s.strength > 0,
-            fbMethod);
+            flowAt(time, atTime),
+            !diagActive && resolve_dlss5::needsTemporalMotion(s.mode) && s.strength > 0, fbMethod);
     }
 
     double referenceTime(double time) const {
@@ -1338,7 +1950,9 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
             return value;
         };
         const auto show = [&](const std::string& id, bool visible) {
-            getParam(id)->setIsSecret(!visible);
+            if (auto* param = getParam(id)) {
+                if (param->getIsSecret() != !visible) param->setIsSecret(!visible);
+            }
         };
 
         // Pass 2 / Pass 3 conditional visibility (Pass 1 always visible inside Neural Passes)
@@ -1361,7 +1975,7 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
         // Motion & Anti-flicker conditional visibility
         const bool fusion = isFusionContext();
         const auto flow = flowAt(time, atTime);
-        const auto demand = demandedFlowAt(time, atTime);
+        const auto demand = demandedFlowAt(time, atTime, false);
         const auto temporal = antiFlickerAt(time, atTime);
         const bool temporalActive = temporal.mode != resolve_dlss5::AntiFlickerMode::Off;
 
@@ -1532,7 +2146,8 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
         settings.referenceWhiteNits =
             static_cast<float>(fetchDoubleParam(kParamReferenceWhite)->getValueAtTime(time));
         settings.peakNits =
-            static_cast<float>(fetchDoubleParam(kParamPeakNits)->getValueAtTime(time));
+            std::max(static_cast<float>(fetchDoubleParam(kParamPeakNits)->getValueAtTime(time)),
+                     settings.referenceWhiteNits);
 
         int style = 0;
         style_->getValueAtTime(time, style);
@@ -1615,29 +2230,33 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
     OFX::PushButtonParam* reset_ = nullptr;
     OFX::ChoiceParam* legacyInputEncoding_ = nullptr;
 
-    std::unique_ptr<resolve_dlss5::Feature18Runtime> runtime_;
     std::unique_ptr<resolve_dlss5::CudaD3D12Bridge> cudaBridge_;
-    std::mutex stateMutex_;
+    std::unique_ptr<resolve_dlss5::Feature18Runtime> runtime_;
+    std::shared_ptr<InstanceSlot> slot_;
+    std::mutex statusMutex_;
+    std::mutex messageMutex_;
+    std::atomic<bool> applyingPreset_{false};
+    std::atomic<bool> historyResetRequested_{true};
+    std::atomic<bool> timelineInvalidateRequested_{false};
+    std::atomic<bool> temporalInvalidateRequested_{false};
+    std::atomic<double> sequenceFrameStep_{1.0};
+    std::atomic<bool> sequenceInteractive_{false};
+    std::atomic<std::uint64_t> paramChangeEpoch_{0};
+    std::atomic<bool> degradedPassthrough_{false};
+
     resolve_dlss5::TimelineProcessor timeline_;
     resolve_dlss5::OpticalFlow flow_;
     resolve_dlss5::FrameGuidanceCache guidance_;
     resolve_dlss5::FrameGuidanceCache::Output sharedMotion_;
+    std::vector<float> sharedConfidence_;
+    std::uint64_t sharedConfidenceRev_ = 0;
     resolve_dlss5::AntiFlicker antiFlicker_;
 
     resolve_dlss5::DetailSettings lastDetailSettings_{};
     float lastHdrTransferStrength_ = 1.0f;
     int lastOutputView_ = 0;
-    double lastOutputMix_ = 1.0;
+    float lastOutputMix_ = 1.0f;
     float lastSplitPosition_ = 0.5f;
-    struct GpuTemporalEncodingKey {
-        resolve_dlss5::InputEncoding encoding = resolve_dlss5::InputEncoding::Automatic;
-        float paperWhiteScale = 1.0f;
-        float referenceWhiteNits = 203.0f;
-        float peakNits = 1000.0f;
-        bool premultiplied = false;
-        float hdrTransferStrength = 1.0f;
-        bool operator==(const GpuTemporalEncodingKey&) const = default;
-    };
 
     double lastCudaTime_ = 0.0;
     bool lastCudaTimeValid_ = false;
@@ -1646,24 +2265,35 @@ class ResolveDlss5Plugin final : public OFX::ImageEffect {
     std::string lastGpuTemporalUniqueId_;
     int lastGpuTemporalWidth_ = 0;
     int lastGpuTemporalHeight_ = 0;
+    double lastGpuTemporalScaleX_ = 1.0;
+    double lastGpuTemporalScaleY_ = 1.0;
+    resolve_dlss5::Feature18Settings lastGpuTemporalNrSettings_{};
     resolve_dlss5::AntiFlickerSettings lastGpuTemporalSettings_{};
     resolve_dlss5::DetailSettings lastGpuTemporalDetail_{};
-    GpuTemporalEncodingKey lastGpuTemporalEncoding_{};
+    float lastGpuTemporalHdrTransfer_ = 1.0f;
     resolve_dlss5::FlowMethod lastGpuTemporalFlowMethod_ = resolve_dlss5::FlowMethod::None;
     int lastGpuTemporalFlowQuality_ = 0;
     bool lastGpuTemporalValid_ = false;
     std::vector<float> stagingSrc_;
     std::vector<float> stagingDst_;
 
-    double sequenceFrameStep_ = 1;
+    std::chrono::steady_clock::time_point gpuFailureCooldownUntil_{};
+    std::string lastGpuFailureError_;
+    double lastGpuFailureFrameTime_ = 0.0;
+    std::uint64_t lastGpuFailureEpoch_ = 0;
+
     bool runtimeErrorVisible_ = false;
-    bool sequenceInteractive_ = false;
     const char* renderStage_ = "idle";
     OfxRectI renderBounds_{}, renderOutputBounds_{};
     double lastTemporalFps_ = 0;
     std::string frameRateSource_ = "unused", runtimeError_, temporalWarning_;
+    std::string pendingTemporalWarning_;
+    bool clearTemporalWarning_ = false;
+    std::string lastErrorStatus_;
+    std::string lastWrittenStatus_;
     std::chrono::steady_clock::time_point lastErrorLog_{};
-    bool resetRequested_ = true;
+    int lastPassthroughReason_ = 0;
+    std::atomic<int> lastIdentityReason_{0};
     std::uint64_t renderCount_ = 0;
     std::chrono::steady_clock::time_point lastTimingLog_{};
 };
@@ -1696,91 +2326,107 @@ class SplitOverlayInteract final : public OFX::OverlayInteract {
     }
 
     bool draw(const OFX::DrawArgs& args) override {
-        OfxDrawContextHandle ctx = OFX::Private::gDrawSuite ? args.context : nullptr;
-        if (!ctx || !isSplitViewActive(args.time)) return false;
+        try {
+            OfxDrawContextHandle ctx = OFX::Private::gDrawSuite ? args.context : nullptr;
+            if (!ctx || !isSplitViewActive(args.time) || !plugin_->sourceClip()) return false;
 
-        const OfxRectD rod = plugin_->sourceClip()->getRegionOfDefinition(args.time);
-        const double width = rod.x2 - rod.x1;
-        const double height = rod.y2 - rod.y1;
-        if (width <= 0.0 || height <= 0.0) return false;
+            const OfxRectD rod = plugin_->sourceClip()->getRegionOfDefinition(args.time);
+            const double width = rod.x2 - rod.x1;
+            const double height = rod.y2 - rod.y1;
+            if (width <= 0.0 || height <= 0.0) return false;
 
-        const double pos =
-            std::clamp(plugin_->splitPositionParam()->getValueAtTime(args.time), 0.0, 1.0);
-        const double splitX = rod.x1 + pos * width;
-        const double midY = rod.y1 + 0.5 * height;
-        const double px = std::max(args.pixelScale.x, 1.0);
-        const double py = std::max(args.pixelScale.y, 1.0);
+            const double pos =
+                std::clamp(plugin_->splitPositionParam()->getValueAtTime(args.time), 0.0, 1.0);
+            const double splitX = rod.x1 + pos * width;
+            const double midY = rod.y1 + 0.5 * height;
+            const double px = std::max(args.pixelScale.x, 1.0);
+            const double py = std::max(args.pixelScale.y, 1.0);
 
-        // Dark shadow backdrop line for contrast on bright scenes
-        const OfxRGBAColourF shadow{0.0f, 0.0f, 0.0f, 0.65f};
-        OFX::Private::gDrawSuite->setColour(ctx, &shadow);
-        OFX::Private::gDrawSuite->setLineWidth(ctx, 4.0f);
-        const OfxPointD linePts[2]{{splitX, rod.y1}, {splitX, rod.y2}};
-        OFX::Private::gDrawSuite->draw(ctx, kOfxDrawPrimitiveLines, linePts, 2);
+            // Dark shadow backdrop line for contrast on bright scenes
+            const OfxRGBAColourF shadow{0.0f, 0.0f, 0.0f, 0.65f};
+            OFX::Private::gDrawSuite->setColour(ctx, &shadow);
+            OFX::Private::gDrawSuite->setLineWidth(ctx, 4.0f);
+            const OfxPointD linePts[2]{{splitX, rod.y1}, {splitX, rod.y2}};
+            OFX::Private::gDrawSuite->draw(ctx, kOfxDrawPrimitiveLines, linePts, 2);
 
-        // Main wipe line (cyan highlight when dragging, crisp white otherwise)
-        const OfxRGBAColourF mainCol =
-            dragging_ ? OfxRGBAColourF{0.25f, 0.88f, 1.0f, 0.95f}
-                      : OfxRGBAColourF{1.0f, 1.0f, 1.0f, 0.90f};
-        OFX::Private::gDrawSuite->setColour(ctx, &mainCol);
-        OFX::Private::gDrawSuite->setLineWidth(ctx, 1.5f);
-        OFX::Private::gDrawSuite->draw(ctx, kOfxDrawPrimitiveLines, linePts, 2);
+            // Main wipe line (cyan highlight when dragging, crisp white otherwise)
+            const OfxRGBAColourF mainCol =
+                dragging_ ? OfxRGBAColourF{0.25f, 0.88f, 1.0f, 0.95f}
+                          : OfxRGBAColourF{1.0f, 1.0f, 1.0f, 0.90f};
+            OFX::Private::gDrawSuite->setColour(ctx, &mainCol);
+            OFX::Private::gDrawSuite->setLineWidth(ctx, 1.5f);
+            OFX::Private::gDrawSuite->draw(ctx, kOfxDrawPrimitiveLines, linePts, 2);
 
-        // Center grip circle
-        const double rX = 10.0 * px;
-        const double rY = 10.0 * py;
-        const OfxPointD gripPts[2]{{splitX - rX, midY - rY}, {splitX + rX, midY + rY}};
-        OFX::Private::gDrawSuite->setLineWidth(ctx, 2.0f);
-        OFX::Private::gDrawSuite->draw(ctx, kOfxDrawPrimitiveEllipse, gripPts, 2);
+            // Center grip circle
+            const double rX = 10.0 * px;
+            const double rY = 10.0 * py;
+            const OfxPointD gripPts[2]{{splitX - rX, midY - rY}, {splitX + rX, midY + rY}};
+            OFX::Private::gDrawSuite->setLineWidth(ctx, 2.0f);
+            OFX::Private::gDrawSuite->draw(ctx, kOfxDrawPrimitiveEllipse, gripPts, 2);
 
-        // Subtle labels on left/right of the wipe bar
-        const double labelY = rod.y2 - 24.0 * py;
-        if (pos > 0.08) {
-            const OfxPointD leftPt{splitX - 12.0 * px, labelY};
-            OFX::Private::gDrawSuite->drawText(ctx, "Original", &leftPt,
-                                               kOfxDrawTextAlignmentRight);
+            // Subtle labels on left/right of the wipe bar
+            const double labelY = rod.y2 - 24.0 * py;
+            if (pos > 0.08) {
+                const OfxPointD leftPt{splitX - 12.0 * px, labelY};
+                OFX::Private::gDrawSuite->drawText(ctx, "Original", &leftPt,
+                                                   kOfxDrawTextAlignmentRight);
+            }
+            if (pos < 0.92) {
+                const OfxPointD rightPt{splitX + 12.0 * px, labelY};
+                OFX::Private::gDrawSuite->drawText(ctx, "DLSS NR", &rightPt,
+                                                   kOfxDrawTextAlignmentLeft);
+            }
+            return true;
+        } catch (...) {
+            return false;
         }
-        if (pos < 0.92) {
-            const OfxPointD rightPt{splitX + 12.0 * px, labelY};
-            OFX::Private::gDrawSuite->drawText(ctx, "DLSS NR", &rightPt,
-                                               kOfxDrawTextAlignmentLeft);
-        }
-        return true;
     }
 
     bool penDown(const OFX::PenArgs& args) override {
-        if (!isSplitViewActive(args.time)) return false;
-        const OfxRectD rod = plugin_->sourceClip()->getRegionOfDefinition(args.time);
-        const double width = rod.x2 - rod.x1;
-        if (width <= 0.0) return false;
-        const double pos =
-            std::clamp(plugin_->splitPositionParam()->getValueAtTime(args.time), 0.0, 1.0);
-        const double splitX = rod.x1 + pos * width;
-        const double hitRadius = 14.0 * std::max(args.pixelScale.x, 1.0);
-        if (std::abs(args.penPosition.x - splitX) <= hitRadius) {
-            dragging_ = true;
-            requestRedraw();
-            return true;
+        try {
+            if (!isSplitViewActive(args.time) || !plugin_->sourceClip()) return false;
+            const OfxRectD rod = plugin_->sourceClip()->getRegionOfDefinition(args.time);
+            const double width = rod.x2 - rod.x1;
+            if (width <= 0.0) return false;
+            const double pos =
+                std::clamp(plugin_->splitPositionParam()->getValueAtTime(args.time), 0.0, 1.0);
+            const double splitX = rod.x1 + pos * width;
+            const double hitRadius = 14.0 * std::max(args.pixelScale.x, 1.0);
+            if (std::abs(args.penPosition.x - splitX) <= hitRadius) {
+                dragging_ = true;
+                requestRedraw();
+                return true;
+            }
+            return false;
+        } catch (...) {
+            return false;
         }
-        return false;
     }
 
     bool penMotion(const OFX::PenArgs& args) override {
-        if (!dragging_ || !isSplitViewActive(args.time)) return false;
-        const OfxRectD rod = plugin_->sourceClip()->getRegionOfDefinition(args.time);
-        const double width = rod.x2 - rod.x1;
-        if (width <= 0.0) return false;
-        const double newPos = std::clamp((args.penPosition.x - rod.x1) / width, 0.0, 1.0);
-        plugin_->splitPositionParam()->setValue(newPos);
-        requestRedraw();
-        return true;
+        try {
+            if (!dragging_ || !isSplitViewActive(args.time) || !plugin_->sourceClip()) return false;
+            const OfxRectD rod = plugin_->sourceClip()->getRegionOfDefinition(args.time);
+            const double width = rod.x2 - rod.x1;
+            if (width <= 0.0) return false;
+            const double newPos = std::clamp((args.penPosition.x - rod.x1) / width, 0.0, 1.0);
+            plugin_->splitPositionParam()->setValue(newPos);
+            requestRedraw();
+            return true;
+        } catch (...) {
+            return false;
+        }
     }
 
     bool penUp(const OFX::PenArgs&) override {
-        if (!dragging_) return false;
-        dragging_ = false;
-        requestRedraw();
-        return true;
+        try {
+            if (!dragging_) return false;
+            dragging_ = false;
+            requestRedraw();
+            return true;
+        } catch (...) {
+            return false;
+        }
     }
 
    private:
@@ -1894,6 +2540,8 @@ void ResolveDlss5PluginFactory::load() {
 
 void ResolveDlss5PluginFactory::unload() {
     resolve_dlss5::writeDiagnosticLog("OFX plugin unload action received");
+    resolve_dlss5::CudaD3D12Bridge::drainDeferredCleanupsOnUnload();
+    resolve_dlss5::shutdownParallelRowsPool();
 }
 
 void ResolveDlss5PluginFactory::describe(OFX::ImageEffectDescriptor& descriptor) try {
@@ -1990,7 +2638,7 @@ void ResolveDlss5PluginFactory::describeInContext(OFX::ImageEffectDescriptor& de
     presetBtn->setHint(
         "Applies Magpie 0.7.2 recommended settings (CC Small FP8, Auto Mask, UI Correction, "
         "Skin 0.25, Low Freq 1.25, Chroma/Dark/Highlight Protection 0.5/0.75/1.0, Compression 0.1, "
-        "Laminar DIS++ Quality, Flow Anti-flicker).");
+        "Laminar DIS++ Balanced, Flow Anti-flicker).");
     presetBtn->setParent(*colorTone);
     page->addChild(*presetBtn);
 
@@ -2186,7 +2834,7 @@ void ResolveDlss5PluginFactory::describeInContext(OFX::ImageEffectDescriptor& de
         {"Performance", "Balanced", "Quality", "High Quality", "Highest Quality"}, motionAf));
     page->addChild(*defineChoice(
         descriptor, kParamLaminarQuality, "Laminar Flow Quality",
-        "Project Laminar v0.5.0 optical flow preset (Fast / Balanced / Quality).", 2,
+        "Project Laminar v0.5.0 optical flow preset (Fast / Balanced / Quality).", 1,
         {"Fast", "Balanced", "Quality"}, motionAf));
 
     // Fusion-only External MV controls (hidden on Edit/Color pages)

@@ -68,4 +68,8 @@ class OpticalFlow final {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Drains any GPU NVOF sessions/buffers deferred from non-CUDA UI threads.
+// Called on plugin unload outside DllMain loader lock.
+void drainDeferredOpticalFlowCleanupsOnUnload() noexcept;
 }  // namespace resolve_dlss5

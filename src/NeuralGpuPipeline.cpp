@@ -200,7 +200,7 @@ struct NeuralGpuPipeline::Impl {
     ComPtr<ID3D12DescriptorHeap> heap;
     UINT descriptorSize = 0;
     UINT nextDescriptor = 0;
-    static constexpr UINT kMaxDescriptors = 256;
+    static constexpr UINT kMaxDescriptors = 4096;
 
     ComPtr<ID3D12PipelineState> psoEncode;
     ComPtr<ID3D12PipelineState> psoDsVert;
@@ -219,11 +219,11 @@ struct NeuralGpuPipeline::Impl {
     // Scratch textures for downsample / residual / upsample
     int dsSW = 0, dsTH = 0;
     int resSW = 0, resSH = 0, resTW = 0, resTH = 0;
-    bool resNeedsHoriz = false;
     GpuResourcePool::Lease dsIntermediate;     // SourceExtent.x x TargetExtent.y FP16
     GpuResourcePool::Lease controlledResidual; // TargetExtent FP16
     GpuResourcePool::Lease horizResidual;      // SourceExtent.x x TargetExtent.y FP16
-    GpuResourcePool::Lease dummyBuffer;        // 64-byte fallback SRV/UAV
+    GpuResourcePool::Lease dummySrvBuffer;     // 64-byte fallback SRV (never bound as UAV)
+    GpuResourcePool::Lease dummyUavBuffer;     // 64-byte fallback UAV (never bound as SRV)
     GpuResourcePool::Lease dummyTex;           // 1x1 FP16 fallback RWTexture2D UAV
     GpuResourcePool::Lease zeroHashUpload;     // 32-byte zero buffer for clearing HashOut
 
@@ -298,8 +298,10 @@ struct NeuralGpuPipeline::Impl {
         makePso(kNeural_PrepareTemporalInput_Bytecode, sizeof(kNeural_PrepareTemporalInput_Bytecode), psoPrepareTemporal);
         makePso(kNeural_CopyMotionTexToBuffer_Bytecode, sizeof(kNeural_CopyMotionTexToBuffer_Bytecode), psoCopyMotion);
 
-        dummyBuffer = pool->acquire(bufDesc(64, true), D3D12_HEAP_TYPE_DEFAULT,
-                                    D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        dummySrvBuffer = pool->acquire(bufDesc(64, false), D3D12_HEAP_TYPE_DEFAULT,
+                                       D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+        dummyUavBuffer = pool->acquire(bufDesc(64, true), D3D12_HEAP_TYPE_DEFAULT,
+                                       D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
         dummyTex = pool->acquire(texDesc(1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT),
                                  D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE,
                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -317,9 +319,12 @@ struct NeuralGpuPipeline::Impl {
             return;
         }
         dsIntermediate = {};
-        dsIntermediate = pool->acquire(texDesc(sw, th, DXGI_FORMAT_R16G16B16A16_FLOAT),
-                                       D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE,
-                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        dsSW = 0;
+        dsTH = 0;
+        auto newDs = pool->acquire(texDesc(sw, th, DXGI_FORMAT_R16G16B16A16_FLOAT),
+                                   D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE,
+                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        dsIntermediate = std::move(newDs);
         dsSW = sw;
         dsTH = th;
     }
@@ -331,19 +336,22 @@ struct NeuralGpuPipeline::Impl {
         }
         controlledResidual = {};
         horizResidual = {};
-        controlledResidual = pool->acquire(texDesc(tw, th, DXGI_FORMAT_R16G16B16A16_FLOAT),
+        resSW = resSH = resTW = resTH = 0;
+        auto newControlled = pool->acquire(texDesc(tw, th, DXGI_FORMAT_R16G16B16A16_FLOAT),
                                            D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE,
                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        GpuResourcePool::Lease newHoriz;
         if (needsUpsample) {
-            horizResidual = pool->acquire(texDesc(sw, th, DXGI_FORMAT_R16G16B16A16_FLOAT),
-                                          D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE,
-                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            newHoriz = pool->acquire(texDesc(sw, th, DXGI_FORMAT_R16G16B16A16_FLOAT),
+                                     D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE,
+                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
+        controlledResidual = std::move(newControlled);
+        horizResidual = std::move(newHoriz);
         resSW = sw;
         resSH = sh;
         resTW = tw;
         resTH = th;
-        resNeedsHoriz = needsUpsample;
     }
 
     UINT allocBlock(UINT count) {
@@ -438,11 +446,11 @@ void NeuralGpuPipeline::recordEncodeHostToProxy(ID3D12GraphicsCommandList* cmd,
     const UINT pixels = static_cast<UINT>(sourceWidth) * static_cast<UINT>(sourceHeight);
     const UINT base = impl_->allocBlock(6);
     impl_->createBufSrv(base + 0, hostInputBuffer, 16, pixels);
-    impl_->createBufSrv(base + 1, impl_->dummyBuffer.get(), 16, 1);
-    impl_->createBufSrv(base + 2, impl_->dummyBuffer.get(), 16, 1);
-    impl_->createBufSrv(base + 3, impl_->dummyBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 1, impl_->dummySrvBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 2, impl_->dummySrvBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 3, impl_->dummySrvBuffer.get(), 16, 1);
     impl_->createTexUav(base + 4, proxyFullTex, proxyFullTex->GetDesc().Format);
-    impl_->createBufUav(base + 5, guideOutBuffer ? guideOutBuffer : impl_->dummyBuffer.get(), 4,
+    impl_->createBufUav(base + 5, guideOutBuffer ? guideOutBuffer : impl_->dummyUavBuffer.get(), 4,
                         guideOutBuffer ? pixels : 1);
 
     NeuralPostOptions localOpts = opts;
@@ -470,11 +478,11 @@ void NeuralGpuPipeline::recordDownsampleColor(ID3D12GraphicsCommandList* cmd,
     {
         const UINT base = impl_->allocBlock(6);
         impl_->createTexSrv(base + 0, proxyFullTex, proxyFullTex->GetDesc().Format);
-        impl_->createBufSrv(base + 1, impl_->dummyBuffer.get(), 16, 1);
-        impl_->createBufSrv(base + 2, impl_->dummyBuffer.get(), 16, 1);
-        impl_->createBufSrv(base + 3, impl_->dummyBuffer.get(), 16, 1);
+        impl_->createBufSrv(base + 1, impl_->dummySrvBuffer.get(), 16, 1);
+        impl_->createBufSrv(base + 2, impl_->dummySrvBuffer.get(), 16, 1);
+        impl_->createBufSrv(base + 3, impl_->dummySrvBuffer.get(), 16, 1);
         impl_->createTexUav(base + 4, impl_->dsIntermediate.get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-        impl_->createBufUav(base + 5, impl_->dummyBuffer.get(), 16, 1);
+        impl_->createBufUav(base + 5, impl_->dummyUavBuffer.get(), 16, 1);
         impl_->bindAndDispatch(cmd, impl_->psoDsVert.Get(), c, base, base + 4,
                                static_cast<UINT>((sourceWidth + 7) / 8),
                                static_cast<UINT>((targetHeight + 7) / 8));
@@ -487,11 +495,11 @@ void NeuralGpuPipeline::recordDownsampleColor(ID3D12GraphicsCommandList* cmd,
     {
         const UINT base = impl_->allocBlock(6);
         impl_->createTexSrv(base + 0, impl_->dsIntermediate.get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-        impl_->createBufSrv(base + 1, impl_->dummyBuffer.get(), 16, 1);
-        impl_->createBufSrv(base + 2, impl_->dummyBuffer.get(), 16, 1);
-        impl_->createBufSrv(base + 3, impl_->dummyBuffer.get(), 16, 1);
+        impl_->createBufSrv(base + 1, impl_->dummySrvBuffer.get(), 16, 1);
+        impl_->createBufSrv(base + 2, impl_->dummySrvBuffer.get(), 16, 1);
+        impl_->createBufSrv(base + 3, impl_->dummySrvBuffer.get(), 16, 1);
         impl_->createTexUav(base + 4, reducedColorTex, reducedColorTex->GetDesc().Format);
-        impl_->createBufUav(base + 5, impl_->dummyBuffer.get(), 16, 1);
+        impl_->createBufUav(base + 5, impl_->dummyUavBuffer.get(), 16, 1);
         impl_->bindAndDispatch(cmd, impl_->psoDsHoriz.Get(), c, base, base + 4,
                                static_cast<UINT>((targetWidth + 7) / 8),
                                static_cast<UINT>((targetHeight + 7) / 8));
@@ -513,15 +521,15 @@ void NeuralGpuPipeline::recordDownsampleGuidance(ID3D12GraphicsCommandList* cmd,
                                                  bool hasConfidence) {
     const UINT pixels = static_cast<UINT>(sourceWidth) * static_cast<UINT>(sourceHeight);
     const UINT base = impl_->allocBlock(6);
-    impl_->createBufSrv(base + 0, hasMotion && motionBuffer ? motionBuffer : impl_->dummyBuffer.get(),
+    impl_->createBufSrv(base + 0, hasMotion && motionBuffer ? motionBuffer : impl_->dummySrvBuffer.get(),
                         8, hasMotion && motionBuffer ? pixels : 1);
     impl_->createBufSrv(base + 1,
-                        hasConfidence && confidenceBuffer ? confidenceBuffer : impl_->dummyBuffer.get(),
+                        hasConfidence && confidenceBuffer ? confidenceBuffer : impl_->dummySrvBuffer.get(),
                         4, hasConfidence && confidenceBuffer ? pixels : 1);
-    impl_->createBufSrv(base + 2, impl_->dummyBuffer.get(), 16, 1);
-    impl_->createBufSrv(base + 3, impl_->dummyBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 2, impl_->dummySrvBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 3, impl_->dummySrvBuffer.get(), 16, 1);
     impl_->createTexUav(base + 4, motionOutTex, motionOutTex->GetDesc().Format);
-    impl_->createBufUav(base + 5, impl_->dummyBuffer.get(), 16, 1);
+    impl_->createBufUav(base + 5, impl_->dummyUavBuffer.get(), 16, 1);
 
     const Feature18Settings dummySettings{};
     const NeuralPostOptions dummyOpts{};
@@ -548,13 +556,18 @@ void NeuralGpuPipeline::recordDetailAndComposite(
     // Single-pass direct composite fast path at 100% scale (non-debug):
     // skips ControlledResidual scratch allocation, UpsampleResidualHorizontal, and CompositeToHostVertical.
     if (directComposite) {
+        if (impl_->controlledResidual.get() || impl_->horizResidual.get()) {
+            impl_->controlledResidual = {};
+            impl_->horizResidual = {};
+            impl_->resSW = impl_->resSH = impl_->resTW = impl_->resTH = 0;
+        }
         const auto c = buildConstants(sourceWidth, sourceHeight, targetWidth, targetHeight,
                                       settings, opts, false, false, kNeuralFlagDirectComposite);
         const UINT base = impl_->allocBlock(6);
         impl_->createTexSrv(base + 0, reducedColorTex, reducedColorTex->GetDesc().Format);
         impl_->createTexSrv(base + 1, reducedDenoisedTex, reducedDenoisedTex->GetDesc().Format);
         impl_->createBufSrv(base + 2, hostInputBuffer, 16, pixels);
-        impl_->createBufSrv(base + 3, impl_->dummyBuffer.get(), 16, 1);
+        impl_->createBufSrv(base + 3, impl_->dummySrvBuffer.get(), 16, 1);
         impl_->createTexUav(base + 4, impl_->dummyTex.get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
         impl_->createBufUav(base + 5, hostOutputBuffer, 16, pixels);
         impl_->bindAndDispatch(cmd, impl_->psoPrepareResidual.Get(), c, base, base + 4,
@@ -576,10 +589,10 @@ void NeuralGpuPipeline::recordDetailAndComposite(
         const UINT base = impl_->allocBlock(6);
         impl_->createTexSrv(base + 0, reducedColorTex, reducedColorTex->GetDesc().Format);
         impl_->createTexSrv(base + 1, reducedDenoisedTex, reducedDenoisedTex->GetDesc().Format);
-        impl_->createBufSrv(base + 2, impl_->dummyBuffer.get(), 16, 1);
-        impl_->createBufSrv(base + 3, impl_->dummyBuffer.get(), 16, 1);
+        impl_->createBufSrv(base + 2, impl_->dummySrvBuffer.get(), 16, 1);
+        impl_->createBufSrv(base + 3, impl_->dummySrvBuffer.get(), 16, 1);
         impl_->createTexUav(base + 4, impl_->controlledResidual.get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-        impl_->createBufUav(base + 5, impl_->dummyBuffer.get(), 16, 1);
+        impl_->createBufUav(base + 5, impl_->dummyUavBuffer.get(), 16, 1);
         impl_->bindAndDispatch(cmd, impl_->psoPrepareResidual.Get(), c, base, base + 4,
                                static_cast<UINT>((targetWidth + 7) / 8),
                                static_cast<UINT>((targetHeight + 7) / 8));
@@ -595,11 +608,11 @@ void NeuralGpuPipeline::recordDetailAndComposite(
         // 2. UpsampleResidualHorizontal @ SourceExtent.x x TargetExtent.y
         const UINT base = impl_->allocBlock(6);
         impl_->createTexSrv(base + 0, impl_->controlledResidual.get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-        impl_->createBufSrv(base + 1, impl_->dummyBuffer.get(), 16, 1);
-        impl_->createBufSrv(base + 2, impl_->dummyBuffer.get(), 16, 1);
-        impl_->createBufSrv(base + 3, impl_->dummyBuffer.get(), 16, 1);
+        impl_->createBufSrv(base + 1, impl_->dummySrvBuffer.get(), 16, 1);
+        impl_->createBufSrv(base + 2, impl_->dummySrvBuffer.get(), 16, 1);
+        impl_->createBufSrv(base + 3, impl_->dummySrvBuffer.get(), 16, 1);
         impl_->createTexUav(base + 4, impl_->horizResidual.get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-        impl_->createBufUav(base + 5, impl_->dummyBuffer.get(), 16, 1);
+        impl_->createBufUav(base + 5, impl_->dummyUavBuffer.get(), 16, 1);
         impl_->bindAndDispatch(cmd, impl_->psoUpHoriz.Get(), c, base, base + 4,
                                static_cast<UINT>((sourceWidth + 7) / 8),
                                static_cast<UINT>((targetHeight + 7) / 8));
@@ -622,9 +635,9 @@ void NeuralGpuPipeline::recordDetailAndComposite(
         impl_->createBufSrv(base + 0, hostInputBuffer, 16, pixels);
         impl_->createTexSrv(base + 1, proxyFullTex, proxyFullTex->GetDesc().Format);
         impl_->createTexSrv(base + 2, horizSrc, DXGI_FORMAT_R16G16B16A16_FLOAT);
-        impl_->createBufSrv(base + 3, impl_->dummyBuffer.get(), 16, 1);
+        impl_->createBufSrv(base + 3, impl_->dummySrvBuffer.get(), 16, 1);
         impl_->createBufUav(base + 4, hostOutputBuffer, 16, pixels);
-        impl_->createBufUav(base + 5, impl_->dummyBuffer.get(), 16, 1);
+        impl_->createBufUav(base + 5, impl_->dummyUavBuffer.get(), 16, 1);
         impl_->bindAndDispatch(cmd, impl_->psoCompositeVert.Get(), c, base, base + 4,
                                static_cast<UINT>((sourceWidth + 7) / 8),
                                static_cast<UINT>((sourceHeight + 7) / 8));
@@ -660,10 +673,10 @@ void NeuralGpuPipeline::recordApplyOutputView(ID3D12GraphicsCommandList* cmd,
     const UINT base = impl_->allocBlock(6);
     impl_->createBufSrv(base + 0, hostOriginalBuffer, 16, pixels);
     impl_->createBufSrv(base + 1, hostProcessedBuffer, 16, pixels);
-    impl_->createBufSrv(base + 2, impl_->dummyBuffer.get(), 16, 1);
-    impl_->createBufSrv(base + 3, impl_->dummyBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 2, impl_->dummySrvBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 3, impl_->dummySrvBuffer.get(), 16, 1);
     impl_->createBufUav(base + 4, hostOutputBuffer, 16, pixels);
-    impl_->createBufUav(base + 5, impl_->dummyBuffer.get(), 16, 1);
+    impl_->createBufUav(base + 5, impl_->dummyUavBuffer.get(), 16, 1);
 
     const Feature18Settings dummySettings{};
     const auto c = buildConstants(sourceWidth, sourceHeight, sourceWidth, sourceHeight,
@@ -689,20 +702,23 @@ void NeuralGpuPipeline::recordHashBuffer(ID3D12GraphicsCommandList* cmd,
     cmd->ResourceBarrier(1, &toUav);
 
     const UINT pixels = static_cast<UINT>(sourceWidth) * static_cast<UINT>(sourceHeight);
+    const UINT groups = (pixels + 255u) / 256u;
+    if (groups > 65535u) {
+        throw std::invalid_argument("recordHashBuffer exceeds D3D12 1D dispatch limit");
+    }
     const UINT base = impl_->allocBlock(6);
     impl_->createBufSrv(base + 0, hostInputBuffer, 16, pixels);
-    impl_->createBufSrv(base + 1, impl_->dummyBuffer.get(), 16, 1);
-    impl_->createBufSrv(base + 2, impl_->dummyBuffer.get(), 16, 1);
-    impl_->createBufSrv(base + 3, impl_->dummyBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 1, impl_->dummySrvBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 2, impl_->dummySrvBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 3, impl_->dummySrvBuffer.get(), 16, 1);
     impl_->createRawBufUav(base + 4, hashUavBuffer, 8);
-    impl_->createBufUav(base + 5, impl_->dummyBuffer.get(), 16, 1);
+    impl_->createBufUav(base + 5, impl_->dummyUavBuffer.get(), 16, 1);
 
     const Feature18Settings dummySettings{};
     const NeuralPostOptions dummyOpts{};
     const auto c =
         buildConstants(sourceWidth, sourceHeight, sourceWidth, sourceHeight, dummySettings, dummyOpts);
-    impl_->bindAndDispatch(cmd, impl_->psoHashReduce.Get(), c, base, base + 4,
-                           (pixels + 255u) / 256u, 1);
+    impl_->bindAndDispatch(cmd, impl_->psoHashReduce.Get(), c, base, base + 4, groups, 1);
     const auto uav = uavBarrier(hashUavBuffer);
     cmd->ResourceBarrier(1, &uav);
 }
@@ -714,11 +730,11 @@ void NeuralGpuPipeline::recordPackProxyToLinearRgba8(ID3D12GraphicsCommandList* 
     const UINT pixels = static_cast<UINT>(targetWidth) * static_cast<UINT>(targetHeight);
     const UINT base = impl_->allocBlock(6);
     impl_->createTexSrv(base + 0, proxyTex, proxyTex->GetDesc().Format);
-    impl_->createBufSrv(base + 1, impl_->dummyBuffer.get(), 16, 1);
-    impl_->createBufSrv(base + 2, impl_->dummyBuffer.get(), 16, 1);
-    impl_->createBufSrv(base + 3, impl_->dummyBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 1, impl_->dummySrvBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 2, impl_->dummySrvBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 3, impl_->dummySrvBuffer.get(), 16, 1);
     impl_->createBufUav(base + 4, linearRgba8Out, 4, pixels);
-    impl_->createBufUav(base + 5, impl_->dummyBuffer.get(), 16, 1);
+    impl_->createBufUav(base + 5, impl_->dummyUavBuffer.get(), 16, 1);
 
     const Feature18Settings dummySettings{};
     const NeuralPostOptions dummyOpts{};
@@ -747,19 +763,19 @@ void NeuralGpuPipeline::recordDensifyNvofToMotion(
 
     auto dispatchPass = [&](bool fullOnly) {
         const UINT base = impl_->allocBlock(6);
-        impl_->createBufSrv(base + 0, fwdSparseBuf ? fwdSparseBuf : impl_->dummyBuffer.get(), 4,
+        impl_->createBufSrv(base + 0, fwdSparseBuf ? fwdSparseBuf : impl_->dummySrvBuffer.get(), 4,
                             fwdSparseBuf ? sparseCount : 1);
         impl_->createBufSrv(base + 1,
-                            bidirectional && bwdSparseBuf ? bwdSparseBuf : impl_->dummyBuffer.get(),
+                            bidirectional && bwdSparseBuf ? bwdSparseBuf : impl_->dummySrvBuffer.get(),
                             4, bidirectional && bwdSparseBuf ? sparseCount : 1);
-        impl_->createBufSrv(base + 2, hasCost && fwdCostBuf ? fwdCostBuf : impl_->dummyBuffer.get(),
+        impl_->createBufSrv(base + 2, hasCost && fwdCostBuf ? fwdCostBuf : impl_->dummySrvBuffer.get(),
                             4, hasCost && fwdCostBuf ? costWords : 1);
         impl_->createBufSrv(
             base + 3,
-            bidirectional && hasCost && bwdCostBuf ? bwdCostBuf : impl_->dummyBuffer.get(), 4,
+            bidirectional && hasCost && bwdCostBuf ? bwdCostBuf : impl_->dummySrvBuffer.get(), 4,
             bidirectional && hasCost && bwdCostBuf ? costWords : 1);
         impl_->createTexUav(base + 4, motionOutTex, motionOutTex->GetDesc().Format);
-        impl_->createBufUav(base + 5, wantFull ? fullMotionOutBuf : impl_->dummyBuffer.get(), 8,
+        impl_->createBufUav(base + 5, wantFull ? fullMotionOutBuf : impl_->dummyUavBuffer.get(), 8,
                             wantFull ? fullPixels : 1);
 
         NeuralConstants c{};
@@ -804,8 +820,8 @@ void NeuralGpuPipeline::recordPrepareTemporalInput(
     const UINT base = impl_->allocBlock(6);
     impl_->createBufSrv(base + 0, hostOrigBuf, 16, pixels);
     impl_->createBufSrv(base + 1, hostCorrBuf, 16, pixels);
-    impl_->createBufSrv(base + 2, impl_->dummyBuffer.get(), 16, 1);
-    impl_->createBufSrv(base + 3, impl_->dummyBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 2, impl_->dummySrvBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 3, impl_->dummySrvBuffer.get(), 16, 1);
     impl_->createBufUav(base + 4, currentDeltaOutBuf, 16, pixels);
     impl_->createBufUav(base + 5, guideOutBuf, 4, pixels);
 
@@ -828,11 +844,11 @@ void NeuralGpuPipeline::recordCopyMotionTexToBuffer(ID3D12GraphicsCommandList* c
     const UINT fullPixels = static_cast<UINT>(sourceWidth) * static_cast<UINT>(sourceHeight);
     const UINT base = impl_->allocBlock(6);
     impl_->createTexSrv(base + 0, motionTex, motionTex->GetDesc().Format);
-    impl_->createBufSrv(base + 1, impl_->dummyBuffer.get(), 16, 1);
-    impl_->createBufSrv(base + 2, impl_->dummyBuffer.get(), 16, 1);
-    impl_->createBufSrv(base + 3, impl_->dummyBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 1, impl_->dummySrvBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 2, impl_->dummySrvBuffer.get(), 16, 1);
+    impl_->createBufSrv(base + 3, impl_->dummySrvBuffer.get(), 16, 1);
     impl_->createBufUav(base + 4, fullMotionOutBuf, 8, fullPixels);
-    impl_->createBufUav(base + 5, impl_->dummyBuffer.get(), 16, 1);
+    impl_->createBufUav(base + 5, impl_->dummyUavBuffer.get(), 16, 1);
 
     const Feature18Settings dummySettings{};
     const NeuralPostOptions dummyOpts{};
@@ -849,7 +865,8 @@ void NeuralGpuPipeline::markSubmitted(ID3D12Fence* fence, std::uint64_t fenceVal
     impl_->dsIntermediate.submitted(fence, fenceValue);
     impl_->controlledResidual.submitted(fence, fenceValue);
     impl_->horizResidual.submitted(fence, fenceValue);
-    impl_->dummyBuffer.submitted(fence, fenceValue);
+    impl_->dummySrvBuffer.submitted(fence, fenceValue);
+    impl_->dummyUavBuffer.submitted(fence, fenceValue);
     impl_->dummyTex.submitted(fence, fenceValue);
     impl_->zeroHashUpload.submitted(fence, fenceValue);
 }
@@ -860,7 +877,6 @@ void NeuralGpuPipeline::resetScratch() {
     impl_->horizResidual = {};
     impl_->dsSW = impl_->dsTH = 0;
     impl_->resSW = impl_->resSH = impl_->resTW = impl_->resTH = 0;
-    impl_->resNeedsHoriz = false;
 }
 
 }  // namespace resolve_dlss5

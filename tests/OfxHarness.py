@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import re
 import struct
+import threading
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--plugin', required=True, type=Path)
@@ -17,6 +18,7 @@ P, I, D, S = C.c_void_p, C.c_int, C.c_double, C.c_char_p
 PP = C.POINTER(P)
 objects, callbacks, suites, buffers, fetches, messages, missing = {}, [], {}, [], [], [], []
 params, clips, values = {}, {}, {}
+extra_effects, instance_params = set(), {}
 
 def handle(initial=None):
     value = len(objects) + 1
@@ -83,12 +85,23 @@ def same_handle(h, out):
     return 0
 def define_param(h, kind, name, out):
     name = name.decode()
-    value = handle({'OfxParamPropType': [kind], 'OfxPropName': [name.encode()]})
+    value = handle({'OfxParamPropType': [kind], 'OfxPropName': [name.encode()],
+                    'OfxParamPropSecret': [0]})
     params[name] = value
     out[0] = value
     return 0
+def _inst_param(eff, pname):
+    key = (eff, pname)
+    if key not in instance_params:
+        base = objects[params[pname]]
+        cloned = {k: list(v) for k, v in base.items()}
+        cloned['_owner_effect'] = [eff]
+        instance_params[key] = handle(cloned)
+    return instance_params[key]
+
 def get_param(h, name, out, props):
-    value = params[name.decode()]
+    pname = name.decode()
+    value = _inst_param(h, pname) if h in extra_effects else params[pname]
     out[0] = props[0] = value
     return 0
 def param_value(h, out):
@@ -97,6 +110,9 @@ def param_value(h, out):
     typ = D if kind == b'OfxParamTypeDouble' else S if kind == b'OfxParamTypeString' else I
     C.cast(out, C.POINTER(typ))[0] = value
     return 0
+reentrant_changed = []
+edit_blocks = []
+instance_created = [False]
 def param_set_value(h, raw):
     kind = objects[h]['OfxParamPropType'][0]
     if kind == b'OfxParamTypeString':
@@ -105,6 +121,21 @@ def param_set_value(h, raw):
         values[h] = struct.unpack('<d', struct.pack('<Q', raw))[0]
     else:
         values[h] = C.c_int(raw & 0xFFFFFFFF).value
+    # Mirror real DaVinci Resolve: paramSetValue synchronously dispatches
+    # OfxActionInstanceChanged(OfxChangePluginEdited) on the same thread.
+    if instance_created[0]:
+        pname = objects[h]['OfxPropName'][0]
+        target_effect = objects[h].get('_owner_effect', [effect])[0]
+        props = handle({
+            'OfxPropName': [pname],
+            'OfxPropType': [b'OfxTypeParameter'],
+            'OfxPropChangeReason': [b'OfxChangePluginEdited'],
+            'OfxPropTime': [0.],
+            'OfxImageEffectPropRenderScale': [1., 1.],
+        })
+        st = entry(b'OfxActionInstanceChanged', target_effect, props, None)
+        reentrant_changed.append((pname.decode(), st))
+        assert st in (0, 14), f'Re-entrant OfxActionInstanceChanged failed for {pname.decode()}: status={st}'
     return 0
 suites[b'OfxParameterSuite', 1] = suite('ofxParam', {
     'paramDefine': cb([P, S, S, PP], define_param),
@@ -114,6 +145,8 @@ suites[b'OfxParameterSuite', 1] = suite('ofxParam', {
     'paramGetValue': cb([P, P], param_value),
     'paramGetValueAtTime': cb([P, D, P], lambda h, time, out: param_value(h, out)),
     'paramSetValue': cb([P, C.c_uint64], param_set_value),
+    'paramEditBegin': cb([P, S], lambda h, name: (edit_blocks.append(('begin', name.decode() if name else '')), 0)[1]),
+    'paramEditEnd': cb([P], lambda h: (edit_blocks.append(('end', '')), 0)[1]),
 })
 w, h = 192, 128
 source = (C.c_float * (w*h*4))()
@@ -223,7 +256,7 @@ assert objects[params['nrTemporalFlowMethod']]['OfxParamPropChoiceOption'] == [
 assert objects[params['nrTemporalFlowMethod']]['OfxParamPropDefault'] == [2]
 assert objects[params['nrLaminarFlowQuality']]['OfxParamPropChoiceOption'] == [
     b'Fast', b'Balanced', b'Quality']
-assert objects[params['nrLaminarFlowQuality']]['OfxParamPropDefault'] == [2]
+assert objects[params['nrLaminarFlowQuality']]['OfxParamPropDefault'] == [1]
 assert 'nrApplyMagpie072Preset' in params
 assert objects[params['nrSkinStructure']]['OfxParamPropDefault'] == [0.0]
 assert objects[params['nrInferenceScale']]['OfxParamPropDefault'] == [100]
@@ -232,16 +265,28 @@ assert len(objects[params['nrDiagnosticView']]['OfxParamPropChoiceOption']) == 8
 for legacy_id in ('nrInputEncoding', 'nrPreset', 'nrPass2Preset', 'nrPass3Preset', 'nrShowAdvanced', 'nrMotionStatus'):
     assert legacy_id in params and objects[params[legacy_id]].get('OfxParamPropSecret') == [1], legacy_id
 action('OfxActionCreateInstance', effect)
-def change(name, value):
+instance_created[0] = True
+def change(name, value, reason=b'OfxChangeUserEdited'):
     values[params[name]] = value
     props = handle({'OfxPropName': [name.encode()], 'OfxPropType': [b'OfxTypeParameter'],
-        'OfxPropChangeReason': [b'OfxChangeUserEdited'], 'OfxPropTime': [0.], 'OfxImageEffectPropRenderScale': [1., 1.]})
+        'OfxPropChangeReason': [reason], 'OfxPropTime': [0.], 'OfxImageEffectPropRenderScale': [1., 1.]})
     action('OfxActionInstanceChanged', effect, props)
 def get_val(name):
     h = params[name]
     return values.get(h, objects[h].get('OfxParamPropDefault', [0])[0])
+# Non-user change reason on preset push button must be ignored
+change('nrLaminarFlowQuality', 2)
+change('nrApplyMagpie072Preset', 0, reason=b'OfxChangeTime')
+assert get_val('nrModelPreset') == 0, 'Non-user reason should not apply Magpie preset'
+assert get_val('nrLaminarFlowQuality') == 2
 # Verify Magpie 0.7.2 Quick Preset PushButton applies all 12 expected settings
+# under synchronous Resolve-style re-entrancy with 0 status=1 failures and edit blocks
+reentrant_changed.clear()
+edit_blocks.clear()
 change('nrApplyMagpie072Preset', 0)
+assert ('begin', 'Apply Magpie 0.7.2 Preset') in edit_blocks and ('end', '') in edit_blocks, edit_blocks
+assert len(reentrant_changed) >= 10, f'Expected synchronous re-entrant InstanceChanged callbacks: {reentrant_changed}'
+assert all(st in (0, 14) for _, st in reentrant_changed), reentrant_changed
 assert get_val('nrModelPreset') == 2
 assert get_val('nrAutoMask') == 1
 assert get_val('nrUiCorrection') == 1
@@ -252,9 +297,16 @@ assert abs(get_val('nrDarkProtection') - 0.75) < 1e-6
 assert abs(get_val('nrHighlightProtection') - 1.0) < 1e-6
 assert abs(get_val('nrCompression') - 0.1) < 1e-6
 assert get_val('nrOpticalFlowMethod') == 3
-assert get_val('nrLaminarFlowQuality') == 2
+assert get_val('nrLaminarFlowQuality') == 1
 assert get_val('nrAntiFlickerMode') == 2
 assert objects[params['nrLaminarFlowQuality']]['OfxParamPropSecret'] == [0]
+# Verify legacy nrInputEncoding migration clears legacy param under synchronous re-entrancy (0 status=1)
+reentrant_changed.clear()
+values[params['nrInputEncoding']] = 3
+change('nrColorSpace', 1)
+assert get_val('nrInputEncoding') == 0, 'Legacy nrInputEncoding was not cleared on nrColorSpace change'
+assert any(n == 'nrInputEncoding' and st in (0, 14) for n, st in reentrant_changed), reentrant_changed
+change('nrColorSpace', 0)
 # Restore neutral values for remaining tests
 for k, v in (('nrModelPreset', 0), ('nrAutoMask', 0), ('nrUiCorrection', 0),
              ('nrSkinStructure', 0.0), ('nrLowFrequency', 1.0), ('nrChromaProtection', 0.0),
@@ -337,6 +389,17 @@ for cs_idx, encoding in ((0, 1), (1, 4), (2, 3), (3, 5), (4, 2), (5, 6)):
             assert max(abs(a-b) for a, b in zip(cold, raw_nr)) < 2e-5, 'Cold AF changed the current NR correction'
         codec_outputs.append({'Encoding': encoding, 'Mode': mode, 'FiniteAndAlphaPreserved': True,
             'RawNrMinGreen': min(raw_nr[1::4]), 'TemporalMinGreen': min(value[1::4])})
+# Verify HDR peakNits < referenceWhiteNits clamps cleanly without status=1 (M4)
+change('nrColorSpace', 2)
+change('nrExternalMotion', 0)
+change('nrAntiFlickerMode', 0)
+change('nrReferenceWhite', 500.)
+change('nrPeakNits', 400.)
+clamped_hdr = render(35.)
+assert all(math.isfinite(v) for v in clamped_hdr), 'Clamped HDR render non-finite'
+change('nrReferenceWhite', 203.)
+change('nrPeakNits', 1000.)
+
 # Verify Split View + Diagnostic View (bypasses AF)
 change('nrColorSpace', 0)
 change('nrExternalMotion', 0)
@@ -440,6 +503,100 @@ for flow_idx, base_t in ((3, 90.), (2, 110.)):  # 3 = Laminar DIS++, 2 = NVIDIA
     change('nrResidualStrength', 1.0)
 change('nrAntiFlickerMode', 0)
 
+# Verify CUDA=1 parameter tweaks (nrLowFrequency, nrPass2*, nrApplyMagpie072Preset) render cleanly
+# with repeated-frame determinism and zero re-entrant InstanceChanged failures.
+change('nrOpticalFlowMethod', 3)
+change('nrPassCount', 1)  # 2 Passes
+render_cuda(130.)
+lf_base = render_cuda(131.)
+change('nrLowFrequency', 1.35)
+lf_tweaked = render_cuda(131.)
+assert render_cuda(131.) == lf_tweaked, 'CUDA nrLowFrequency repeated render non-deterministic'
+change('nrPass2Intensity', 0.65)
+p2_tweaked = render_cuda(131.)
+assert render_cuda(131.) == p2_tweaked, 'CUDA nrPass2Intensity repeated render non-deterministic'
+change('nrPassCount', 0)
+change('nrLowFrequency', 1.0)
+reentrant_changed.clear()
+change('nrApplyMagpie072Preset', 0)
+assert all(st in (0, 14) for _, st in reentrant_changed), reentrant_changed
+preset_f1 = render_cuda(140.)
+preset_f2 = render_cuda(141.)
+assert render_cuda(141.) == preset_f2, 'CUDA Apply Magpie 0.7.2 Preset repeated render non-deterministic'
+change('nrAntiFlickerMode', 0)
+
+# --- 6-Instance Concurrent OFX Multi-Instance LRU + Preset + Off-CUDA-Thread Destroy Test ---
+def create_multi_instance():
+    eff = handle()
+    put(eff, 'OfxPropType', b'OfxTypeImageEffect')
+    put(eff, 'OfxImageEffectPropContext', b'OfxImageEffectContextGeneral')
+    extra_effects.add(eff)
+    action('OfxActionCreateInstance', eff)
+    return eff
+
+def change_inst(eff, name, value, reason=b'OfxChangeUserEdited'):
+    ph = _inst_param(eff, name)
+    values[ph] = value
+    props = handle({'OfxPropName': [name.encode()], 'OfxPropType': [b'OfxTypeParameter'],
+        'OfxPropChangeReason': [reason], 'OfxPropTime': [0.], 'OfxImageEffectPropRenderScale': [1., 1.]})
+    action('OfxActionInstanceChanged', eff, props)
+
+def get_val_inst(eff, name):
+    ph = _inst_param(eff, name)
+    return values.get(ph, objects[ph].get('OfxParamPropDefault', [0])[0])
+
+def render_cuda_inst(eff, time_val):
+    cuda_props = handle({'OfxPropTime': [time_val], 'OfxImageEffectPropRenderWindow': [0, 0, w, h],
+        'OfxImageEffectPropRenderScale': [1., 1.], 'OfxImageEffectPropFieldToRender': [b'OfxFieldNone'],
+        'OfxImageEffectPropInteractiveRenderStatus': [0], 'OfxImageEffectPropSequentialRenderStatus': [1],
+        'OfxImageEffectPropCudaEnabled': [1], 'OfxImageEffectPropCudaStream': [cu_stream.value]})
+    action('OfxImageEffectActionRender', eff, cuda_props)
+    assert nvcuda.cuStreamSynchronize(cu_stream) == 0
+    cuda_out = (C.c_float * (w * h * 4))()
+    assert nvcuda.cuMemcpyDtoH_v2(C.byref(cuda_out), d_dst, C.c_size_t(nbytes)) == 0
+    out_list = list(cuda_out)
+    assert all(math.isfinite(v) for v in out_list), f'Multi-instance CUDA time={time_val} non-finite'
+    assert out_list[3::4] == list(source)[3::4], f'Multi-instance CUDA time={time_val} alpha modified'
+    return out_list
+
+src_list = list(source)
+multi_effects = [create_multi_instance() for _ in range(6)]
+for idx, eff in enumerate(multi_effects):
+    reentrant_changed.clear()
+    change_inst(eff, 'nrApplyMagpie072Preset', 0)
+    assert len(reentrant_changed) >= 10 and all(st in (0, 14) for _, st in reentrant_changed), (idx, reentrant_changed)
+    assert get_val_inst(eff, 'nrModelPreset') == 2
+    assert get_val_inst(eff, 'nrOpticalFlowMethod') == 3
+    assert get_val_inst(eff, 'nrAntiFlickerMode') == 2
+    render_cuda_inst(eff, 200. + idx * 10.)
+    out2 = render_cuda_inst(eff, 201. + idx * 10.)
+    mean_abs = sum(abs(a - b) for i, (a, b) in enumerate(zip(out2, src_list)) if i % 4 != 3) / (w * h * 3)
+    assert mean_abs > 1e-4, f'Multi-instance {idx} produced near-zero delta: {mean_abs}'
+
+# Cycle back to evicted instances 0 and 1 (exercising real InstanceRegistry + evictIdlePeers(2) re-hydration)
+change_inst(multi_effects[0], 'nrResidualStrength', 0.85)
+change_inst(multi_effects[0], 'nrResidualStrength', 1.0)
+for idx, base_t in ((0, 300.), (1, 310.)):
+    render_cuda_inst(multi_effects[idx], base_t)
+    rehydrated = render_cuda_inst(multi_effects[idx], base_t + 1.)
+    mean_abs = sum(abs(a - b) for i, (a, b) in enumerate(zip(rehydrated, src_list)) if i % 4 != 3) / (w * h * 3)
+    assert mean_abs > 1e-4, f'Rehydrated instance {idx} produced near-zero delta: {mean_abs}'
+
+for eff in multi_effects[:-1]:
+    action('OfxActionDestroyInstance', eff)
+# Destroy final instance on a UI-style background thread with no CUDA context bound (deferred CUDA cleanup)
+ui_destroy_err = []
+def _destroy_on_ui_thread():
+    try:
+        action('OfxActionDestroyInstance', multi_effects[-1])
+    except Exception as exc:
+        ui_destroy_err.append(exc)
+t_destroy = threading.Thread(target=_destroy_on_ui_thread)
+t_destroy.start()
+t_destroy.join(timeout=15.0)
+assert not t_destroy.is_alive(), 'UI-thread OfxActionDestroyInstance hung (>15s)'
+assert not ui_destroy_err, f'UI-thread OfxActionDestroyInstance failed: {ui_destroy_err}'
+
 cuda_mode[0] = False
 nvcuda.cuMemFree_v2(d_dst)
 nvcuda.cuMemFree_v2(d_src)
@@ -448,6 +605,34 @@ nvcuda.cuCtxDestroy_v2(cu_ctx)
 
 action('OfxActionDestroyInstance', effect)
 action('OfxActionUnload')
+# Verify real Windows DLL unload (FreeLibrary -> DllMain DLL_PROCESS_DETACH) + clean reload cycle
+# (exercises P0-6 ParallelRows loader-lock safety + drainDeferredCleanupsOnUnload)
+kernel32 = C.WinDLL('kernel32', use_last_error=True)
+kernel32.FreeLibrary.argtypes = [P]
+kernel32.FreeLibrary.restype = C.c_int
+assert kernel32.FreeLibrary(P(dll._handle)) != 0, f'FreeLibrary failed: {C.get_last_error()}'
+dll_reload = C.CDLL(str(args.plugin.resolve()))
+dll_reload.OfxGetPlugin.argtypes = [I]
+dll_reload.OfxGetPlugin.restype = C.POINTER(Plugin)
+plugin_reload = dll_reload.OfxGetPlugin(0).contents
+C.CFUNCTYPE(None, C.POINTER(Host))(plugin_reload.setHost)(C.byref(host))
+entry_reload = C.CFUNCTYPE(I, S, P, P, P)(plugin_reload.main)
+def action_reload(name, eff=None, inputs=None, outputs=None):
+    st = entry_reload(name.encode(), eff, inputs, outputs)
+    assert st in (0, 14), (name, st, messages[-3:])
+    return st
+reload_effect = handle()
+put(reload_effect, 'OfxPropType', b'OfxTypeImageEffect')
+put(reload_effect, 'OfxImageEffectPropContext', b'OfxImageEffectContextGeneral')
+action_reload('OfxActionLoad')
+action_reload('OfxActionDescribe', reload_effect)
+reload_desc = handle({'OfxImageEffectPropContext': [b'OfxImageEffectContextGeneral']})
+action_reload('OfxImageEffectActionDescribeInContext', reload_effect, reload_desc)
+extra_effects.add(reload_effect)
+action_reload('OfxActionCreateInstance', reload_effect)
+action_reload('OfxActionDestroyInstance', reload_effect)
+action_reload('OfxActionUnload')
+assert kernel32.FreeLibrary(P(dll_reload._handle)) != 0, f'Reload FreeLibrary failed: {C.get_last_error()}'
 assert hashlib.sha256(args.plugin.read_bytes()).hexdigest().upper() == plugin_hash, 'Candidate changed during verification'
 report = {'Host': 'Isolated Python OFX suite harness', 'Plugin': str(args.plugin.resolve()), 'PluginSHA256': plugin_hash,
     'DescriptorAndInstancePassed': True, 'FiveChoicesDefaultOff': True,
@@ -455,7 +640,8 @@ report = {'Host': 'Isolated Python OFX suite harness', 'Plugin': str(args.plugin
     'ActualCandidateOfxRenderPassed': True, 'DuplicateExact': True, 'ZeroStrengthExact': True,
     'PostOnlyAfChangesPreserveNrOutput': True, 'InternalFlowWithNrNonePassed': True,
     'AfOnlyAmdAndNvidiaFlowPassed': True,
-    'SixEncodingsFourModesRealNrPassed': True, 'CodecOutputs': codec_outputs,
+    'SixEncodingsFourModesRealNrPassed': True, 'MultiInstanceSixConcurrentPassed': True,
+    'UnloadReloadCleanPassed': True, 'CodecOutputs': codec_outputs,
     'Outputs': outputs, 'Fetches': fetches, 'Messages': messages,
     'ResolveLaunched': False, 'NativeResolveInspectorOrExportTested': False}
 args.output.parent.mkdir(parents=True, exist_ok=True)

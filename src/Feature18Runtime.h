@@ -70,15 +70,16 @@ struct GpuTemporalInput {
                        ID3D12Resource* guideBuf, ID3D12Resource* fullMotionBuf,
                        ID3D12Resource* deltaOutBuf, ID3D12Fence* fence, std::uint64_t fenceValue)>
         recordCallback;
+    // Optional post-signal callback invoked strictly after queue->Signal succeeds.
+    // When set, recordCallback receives (nullptr, 0) so leases are never stamped pre-Signal.
+    std::function<void(ID3D12Fence* fence, std::uint64_t fenceValue)> markSubmittedCallback;
 };
 
 struct GpuLaminarInput {
     bool enabled = false;
     bool useCpmLk = false;
-    int quality = 2;
-    ID3D12Resource* sharedRefInput = nullptr;
-    bool hasPrevFrame = false;
-    bool reusePrev = false;
+    int quality = 1;
+    bool forceReset = false;
 };
 
 // D3D12 Feature 18 backend with unified GPU compute post-processing,
@@ -115,7 +116,8 @@ class Feature18Runtime final {
                                ID3D12Resource* outPrevProxyRgba8, int width, int height,
                                const Feature18Settings& settings,
                                const NeuralPostOptions& postOptions, ID3D12Fence* externalFence,
-                               std::uint64_t waitValue, std::uint64_t signalValue);
+                               std::uint64_t waitValue, std::uint64_t signalValue,
+                               bool resetHistory = false);
 
     // Zero-CPU-copy GPU buffer path for CUDA<->D3D12 shared buffers.
     // Waits on externalFence (if non-null) at waitValue, executes full GPU
@@ -135,8 +137,10 @@ class Feature18Runtime final {
                            bool proxyAlreadyPrepared = false,
                            const GpuLaminarInput* laminarInput = nullptr);
 
-    [[nodiscard]] const std::string& lastError() const noexcept;
+    [[nodiscard]] std::string lastError() const;
+    [[nodiscard]] bool isDeviceRemoved() const noexcept;
     void reset();
+    void releaseIdleResources();
     bool ensureDevice();
     [[nodiscard]] ID3D12Device* deviceForPostprocessing() const noexcept;
     [[nodiscard]] std::shared_ptr<GpuResourcePool> resourcePool() const noexcept;

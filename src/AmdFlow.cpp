@@ -9,11 +9,14 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
+#include "FastHash.h"
 #include "ParallelRows.h"
 
 namespace resolve_dlss5 {
@@ -79,13 +82,34 @@ struct AmdFlow::Impl {
     FfxOpticalflowContext context{};
     bool created = false;
     std::vector<unsigned char> scratch;
-    std::vector<unsigned char> committedInput;
+    std::array<unsigned char, 32> committedHash{};
+    bool hasCommitted = false;
+    bool failed = false;
     int width = 0, height = 0, iw = 0, ih = 0, sw = 0, sh = 0, quality = -1;
     ~Impl() {
         if (created) ffxOpticalflowContextDestroy(&context);
         if (event) CloseHandle(event);
     }
-    bool inFlight() const { return fence && fence->GetCompletedValue() < submitted; }
+    bool isDeviceRemoved() const noexcept {
+        if (device && FAILED(device->GetDeviceRemovedReason())) return true;
+        if (fence && fence->GetCompletedValue() == std::numeric_limits<std::uint64_t>::max())
+            return true;
+        return false;
+    }
+    bool inFlight() const noexcept {
+        if (!fence || submitted == 0) return false;
+        const auto done = fence->GetCompletedValue();
+        if (done == std::numeric_limits<std::uint64_t>::max()) return false;
+        if (device && FAILED(device->GetDeviceRemovedReason())) return false;
+        return done < submitted;
+    }
+    bool waitBounded(DWORD timeoutMs) noexcept {
+        if (!inFlight()) return true;
+        if (event && fence && SUCCEEDED(fence->SetEventOnCompletion(submitted, event))) {
+            WaitForSingleObject(event, timeoutMs);
+        }
+        return !inFlight();
+    }
     ComPtr<ID3D12Resource> texture(int w, int h, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags) {
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -190,12 +214,52 @@ struct AmdFlow::Impl {
         readback = buffer(total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
     }
     void wait() {
-        hr(queue->Signal(fence.Get(), ++submitted), "Signal AMD OF fence");
-        if (fence->GetCompletedValue() >= submitted) return;
-        hr(fence->SetEventOnCompletion(submitted, event), "Wait AMD OF fence");
-        if (WaitForSingleObject(event, 10000) != WAIT_OBJECT_0)
+        if (device) {
+            const HRESULT preReason = device->GetDeviceRemovedReason();
+            if (FAILED(preReason)) {
+                failed = true;
+                hr(preReason, "AMD OF device removed");
+            }
+        }
+        const HRESULT sigHr = queue->Signal(fence.Get(), ++submitted);
+        if (FAILED(sigHr)) {
+            failed = true;
+            hr(sigHr, "Signal AMD OF fence");
+        }
+        const auto done = fence->GetCompletedValue();
+        if (done == std::numeric_limits<std::uint64_t>::max()) {
+            failed = true;
+            const HRESULT reason =
+                device ? device->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
+            hr(FAILED(reason) ? reason : DXGI_ERROR_DEVICE_REMOVED, "AMD OF device removed");
+        }
+        if (device) {
+            const HRESULT reason = device->GetDeviceRemovedReason();
+            if (FAILED(reason)) {
+                failed = true;
+                hr(reason, "AMD OF device removed");
+            }
+        }
+        if (done >= submitted) return;
+        const HRESULT evHr = fence->SetEventOnCompletion(submitted, event);
+        if (FAILED(evHr)) {
+            failed = true;
+            hr(evHr, "Wait AMD OF fence");
+        }
+        if (WaitForSingleObject(event, 10000) != WAIT_OBJECT_0) {
+            failed = true;
             throw std::runtime_error(
                 "AMD optical flow GPU wait failed/timed out; session cannot be reused");
+        }
+        const auto postDone = fence->GetCompletedValue();
+        if (postDone == std::numeric_limits<std::uint64_t>::max() ||
+            (device && FAILED(device->GetDeviceRemovedReason()))) {
+            failed = true;
+            const HRESULT reason =
+                device ? device->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
+            hr(FAILED(reason) ? reason : DXGI_ERROR_DEVICE_REMOVED,
+               "AMD OF device removed during wait");
+        }
     }
     void dispatch(const std::vector<unsigned char>& pixels, bool reset) {
         if (inFlight()) throw std::runtime_error("AMD optical flow GPU work still in flight");
@@ -236,6 +300,13 @@ struct AmdFlow::Impl {
         upload->Unmap(0, nullptr);
         hr(allocator->Reset(), "Reset AMD OF allocator");
         hr(list->Reset(allocator.Get(), nullptr), "Reset AMD OF list");
+        struct ListCloseGuard {
+            ID3D12GraphicsCommandList* l = nullptr;
+            bool open = true;
+            ~ListCloseGuard() {
+                if (open && l) l->Close();
+            }
+        } listGuard{list.Get(), true};
         auto b = barrier(color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
         list->ResourceBarrier(1, &b);
         D3D12_TEXTURE_COPY_LOCATION dst{};
@@ -278,6 +349,7 @@ struct AmdFlow::Impl {
                         D3D12_RESOURCE_STATE_COMMON);
             list->ResourceBarrier(1, &b);
         }
+        listGuard.open = false;
         hr(list->Close(), "Close AMD OF dispatch");
         ID3D12CommandList* lists[]{list.Get()};
         queue->ExecuteCommandLists(1, lists);
@@ -325,42 +397,61 @@ struct AmdFlow::Impl {
 };
 AmdFlow::AmdFlow() = default;
 AmdFlow::~AmdFlow() {
-    if (impl_ && impl_->inFlight()) impl_.release();
+    if (impl_ && impl_->inFlight()) {
+        impl_->waitBounded(2000);
+    }
 }
 void AmdFlow::setSharedDevice(ID3D12Device* device) {
     if (sharedDevice_ == device) return;
-    if (!impl_ || !impl_->inFlight()) {
-        impl_.reset();
-    }
+    reset();
     sharedDevice_ = device;
 }
-void AmdFlow::reset() {
-    if (impl_ && impl_->inFlight())
-        throw std::runtime_error("Cannot reset in-flight AMD optical flow session");
-    impl_.reset();
+void AmdFlow::reset() noexcept {
+    if (!impl_) return;
+    if (impl_->inFlight()) {
+        impl_->waitBounded(2000);
+    }
+    if (!impl_->inFlight()) {
+        impl_.reset();
+    } else {
+        impl_->failed = true;
+        impl_->hasCommitted = false;
+    }
 }
 std::vector<float> AmdFlow::estimate(const std::vector<unsigned char>& current,
                                      const std::vector<unsigned char>& previous, int w, int h,
                                      int q) {
+    if (impl_ && impl_->isDeviceRemoved()) {
+        impl_.reset();
+    }
     if (impl_ && impl_->inFlight())
         throw std::runtime_error("AMD optical flow session is unavailable after a GPU timeout");
+    if (impl_ && impl_->failed) {
+        impl_.reset();
+    }
     if (!impl_ || impl_->width != w || impl_->height != h || impl_->quality != q) {
         reset();
+        if (impl_) {
+            throw std::runtime_error("AMD optical flow session is unavailable after a GPU timeout");
+        }
         auto candidate = std::make_unique<Impl>();
         candidate->initialize(w, h, q, sharedDevice_);
         impl_ = std::move(candidate);
     }
-    if (impl_->committedInput != previous) {
+    const auto prevHash = fastHashSpan(std::span<const unsigned char>(previous));
+    const auto currHash = fastHashSpan(std::span<const unsigned char>(current));
+    if (!impl_->hasCommitted || impl_->committedHash != prevHash) {
         impl_->dispatch(previous, true);
         for (int i = 0; i < 5; ++i) impl_->dispatch(previous, false);
     }
     try {
         impl_->dispatch(current, false);
         auto result = impl_->read();
-        impl_->committedInput = current;
+        impl_->committedHash = currHash;
+        impl_->hasCommitted = true;
         return result;
     } catch (...) {
-        impl_->committedInput.clear();
+        impl_->hasCommitted = false;
         throw;
     }
 }

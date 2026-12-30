@@ -2,12 +2,14 @@
 #include "TimelineProcessor.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 
 #include "FastHash.h"
 #include "FrameGuidanceCache.h"
+#include "ParallelRows.h"
 
 namespace resolve_dlss5 {
 TimelineProcessor::TimelineProcessor(std::size_t budget) : budget_(budget) {}
@@ -79,8 +81,24 @@ TimelineProcessor::Output TimelineProcessor::render(double time, const CpuFrame&
         ++stats_.evaluatedFrames;
         if (result->size() != frame.pixels.size())
             throw std::runtime_error("Incomplete neural frame output");
-        for (float value : *result)
-            if (!std::isfinite(value)) throw std::runtime_error("Non-finite neural frame output");
+        {
+            std::atomic<bool> nonFinite{false};
+            const float* data = result->data();
+            const std::size_t rowFloats = static_cast<std::size_t>(frame.width) * 4;
+            const std::size_t pixels = static_cast<std::size_t>(frame.width) * frame.height;
+            parallelRows(frame.height, pixels, [&](int y) noexcept {
+                if (nonFinite.load(std::memory_order_relaxed)) return;
+                const float* row = data + static_cast<std::size_t>(y) * rowFloats;
+                for (std::size_t i = 0; i < rowFloats; ++i) {
+                    if (!std::isfinite(row[i])) {
+                        nonFinite.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+            if (nonFinite.load(std::memory_order_relaxed))
+                throw std::runtime_error("Non-finite neural frame output");
+        }
         if (abort && abort()) throw std::runtime_error("Streaming render cancelled");
         committed_ = current;
         domain_ = domain;
@@ -91,7 +109,7 @@ TimelineProcessor::Output TimelineProcessor::render(double time, const CpuFrame&
         return result;
     } catch (...) {
         invalidate();
-        reset();
+        if (reset) reset();
         throw;
     }
 }

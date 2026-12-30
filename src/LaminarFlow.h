@@ -30,19 +30,18 @@ class LaminarFlow final {
     // (without D3D11_CREATE_DEVICE_SINGLETHREADED) plus a shared D3D12 <-> D3D11 fence.
     void setSharedDevice(ID3D12Device* d3d12Device, LUID adapterLuid);
 
-    // Allocates/caches two D3D12_HEAP_FLAG_SHARED R8G8B8A8_UNORM input textures initially in
-    // D3D12_RESOURCE_STATE_COMMON, opened on D3D11 as Texture2D + SRV.
-    // Returned pointers are borrowed (non-owning) and remain valid until resize or destruction.
-    bool prepareSharedInputs(int width, int height, ID3D12Resource** outCurrD3D12,
-                             ID3D12Resource** outPrevD3D12);
+    // Allocates/caches a D3D11 shared-NT-handle R8G8B8A8_UNORM input texture opened on D3D12
+    // (initially in D3D12_RESOURCE_STATE_COMMON), with a matching D3D11 SRV.
+    // Returned pointer is borrowed (non-owning) and remains valid until resize or destruction.
+    bool prepareSharedInputs(int width, int height, ID3D12Resource** outCurrD3D12);
 
-    // Executes Laminar on the shared D3D11 context synchronized against d3d12Queue via the
-    // internal shared fence. Callers must leave shared inputs in D3D12_RESOURCE_STATE_COMMON
-    // prior to calling. Returns a borrowed R16G16_FLOAT motion texture in
-    // D3D12_RESOURCE_STATE_COMMON (CurrentToPrevious, top-left, +Y down, pixel units).
+    // Executes Laminar in a single pass on the shared D3D11 context synchronized against
+    // d3d12Queue via the internal shared fence. Callers must leave the shared input in
+    // D3D12_RESOURCE_STATE_COMMON prior to calling. When forceReset is true (or after reset()),
+    // primes the current frame and outputs zero motion. Returns a borrowed R16G16_FLOAT motion
+    // texture in D3D12_RESOURCE_STATE_COMMON (CurrentToPrevious, top-left, +Y down, pixel units).
     bool executeShared(ID3D12CommandQueue* d3d12Queue, int width, int height, bool useCpmLk,
-                       int quality, bool feedPrevFirst, bool forceReset,
-                       ID3D12Resource** outMotionD3D12);
+                       int quality, bool forceReset, ID3D12Resource** outMotionD3D12);
 
     // CPU fallback path: uploads RGBA8 frames, executes Laminar on D3D11 (creating a standalone
     // device if setSharedDevice was not called), and reads back dense float2 MotionField.
@@ -52,6 +51,7 @@ class LaminarFlow final {
     // Thread-safe deferred history reset (never calls D3D11 context; safe on UI thread).
     void reset();
 
+    [[nodiscard]] bool isDeviceRemoved() const noexcept;
     [[nodiscard]] const std::string& lastError() const noexcept;
 
    private:

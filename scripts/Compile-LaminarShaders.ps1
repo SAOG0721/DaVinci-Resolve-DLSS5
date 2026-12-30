@@ -17,7 +17,7 @@ if (-not (Test-Path -LiteralPath $FxcPath -PathType Leaf)) {
 
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 
-# Exact 19 cs_5_0 compute shader entry points matching upstream Laminar CMakeLists.txt
+# Exact 27 cs_5_0 compute shader entry points matching upstream Laminar CMakeLists.txt
 $shaders = @(
     # Shared Stage 1: Feature Pyramid & 1-Frame SCD
     @{ File = 'lam_feature_prep.hlsl';  Entry = 'CS_PrepL0';                Header = 'cs_prep_l0.h';              Var = 'g_cs_prep_l0' },
@@ -44,6 +44,16 @@ $shaders = @(
 
     # Variant A+B Fusion: Laminar-CPM-LK
     @{ File = 'lam_refine_lk.hlsl';     Entry = 'CS_RefineInverseLK';       Header = 'cs_refine_inverse_lk.h';    Var = 'g_cs_refine_inverse_lk' },
+
+    # Variant C: GPU-Optimized Kalman-DIS++ + Winner-Takes-All
+    @{ File = 'lam_solver_kalman_opt.hlsl'; Entry = 'CS_KOpt_PrepLumaGrad';        Header = 'cs_kopt_prep_luma_grad.h'; Var = 'g_cs_kopt_prep_luma_grad' },
+    @{ File = 'lam_solver_kalman_opt.hlsl'; Entry = 'CS_KOpt_Downsample2x';        Header = 'cs_kopt_downsample2x.h';   Var = 'g_cs_kopt_downsample2x' },
+    @{ File = 'lam_solver_kalman_opt.hlsl'; Entry = 'CS_KOpt_PatchSeed';           Header = 'cs_kopt_patch_seed.h';     Var = 'g_cs_kopt_patch_seed' },
+    @{ File = 'lam_solver_kalman_opt.hlsl'; Entry = 'CS_KOpt_PatchRedBlackProp';   Header = 'cs_kopt_patch_rb_prop.h';  Var = 'g_cs_kopt_patch_rb_prop' },
+    @{ File = 'lam_solver_kalman_opt.hlsl'; Entry = 'CS_KOpt_PatchKalmanUpdate12'; Header = 'cs_kopt_patch_kalman12.h'; Var = 'g_cs_kopt_patch_kalman12' },
+    @{ File = 'lam_solver_kalman_opt.hlsl'; Entry = 'CS_KOpt_DensifyFlow';         Header = 'cs_kopt_densify_flow.h';   Var = 'g_cs_kopt_densify_flow' },
+    @{ File = 'lam_solver_kalman_opt.hlsl'; Entry = 'CS_KOpt_GlobalAffineIRLS';    Header = 'cs_kopt_global_affine.h';  Var = 'g_cs_kopt_global_affine' },
+    @{ File = 'lam_solver_kalman_opt.hlsl'; Entry = 'CS_KOpt_WinnerTakesAll';      Header = 'cs_kopt_wta.h';            Var = 'g_cs_kopt_wta' },
 
     # Shared Stage 6: Full-Res Self-Guided Convex Upsample, Static UI Persistence & Meta
     @{ File = 'lam_upsample_pack.hlsl'; Entry = 'CS_UpsamplePack';          Header = 'cs_upsample_pack.h';        Var = 'g_cs_upsample_pack' },

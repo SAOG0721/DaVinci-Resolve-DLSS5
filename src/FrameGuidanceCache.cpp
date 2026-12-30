@@ -2,10 +2,12 @@
 #include "FrameGuidanceCache.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <stdexcept>
 
 #include "FastHash.h"
+#include "ParallelRows.h"
 
 namespace resolve_dlss5 {
 FlowSettings activeFlowSettings(FlowSettings s) {
@@ -67,13 +69,26 @@ FrameGuidanceCache::Output FrameGuidanceCache::get(
     hashInto(reference, 32);
     hashInto(external, 64);
     if (key_ && *key_ == key && output_) return output_;
-    if (count * sizeof(float) * 2 > 256U * 1024U * 1024U)
+    if (count * sizeof(float) * 2 > 512U * 1024U * 1024U)
         throw std::runtime_error("Guidance cache exceeds its bounded memory budget");
     try {
         auto output = std::make_shared<const MotionField>(produce());
         if (output->size() != count * 2) throw std::runtime_error("Incomplete shared motion field");
-        for (float v : *output)
-            if (!std::isfinite(v)) throw std::runtime_error("Non-finite shared motion field");
+        std::atomic<bool> nonFinite{false};
+        const float* data = output->data();
+        const std::size_t rowFloats = static_cast<std::size_t>(width) * 2;
+        parallelRows(height, count, [&](int y) noexcept {
+            if (nonFinite.load(std::memory_order_relaxed)) return;
+            const float* row = data + static_cast<std::size_t>(y) * rowFloats;
+            for (std::size_t i = 0; i < rowFloats; ++i) {
+                if (!std::isfinite(row[i])) {
+                    nonFinite.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+        if (nonFinite.load(std::memory_order_relaxed))
+            throw std::runtime_error("Non-finite shared motion field");
         output_ = std::move(output);
         key_ = key;
         ++revision_;

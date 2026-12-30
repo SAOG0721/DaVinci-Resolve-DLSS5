@@ -15,7 +15,7 @@ class AmdFlow {
     AmdFlow();
     ~AmdFlow();
     void setSharedDevice(ID3D12Device* device);
-    void reset();
+    void reset() noexcept;
     std::vector<float> estimate(const std::vector<unsigned char>& current,
                                 const std::vector<unsigned char>& previous, int w, int h,
                                 int quality);
